@@ -135,6 +135,72 @@ std::optional<uint64_t> fileValue(const ElfImage& image, uint64_t address) {
     return std::nullopt;
 }
 
+void checkFinalizers(const ElfImage& fixture) {
+    CHECK(!fixture.finiFunction() && !fixture.finiArray() && !fixture.nodelete());
+    CHECK_EQ(fixture.finiArraySize(), 0);
+    const auto slots = *fixture.initArray();
+    const auto size = fixture.initArraySize();
+    const auto target = fileValue(fixture, slots);
+    CHECK(target.has_value());
+    if (!target) return;
+
+    // Reuse the RELR fixture's actual code and array addresses. A minimal
+    // dynamic table isolates these tags from other metadata and their order.
+    auto bytes = fixture.bytes();
+    Elf64_Dyn tags[5]{};
+    Elf64_Phdr dynamic{};
+    for (uint16_t i = 0; i < fixture.phnum(); ++i) {
+        std::memcpy(&dynamic, fixture.phdrBytes().data() + i * sizeof(dynamic), sizeof(dynamic));
+        if (dynamic.p_type == PT_DYNAMIC) break;
+    }
+    CHECK(dynamic.p_type == PT_DYNAMIC && dynamic.p_filesz >= sizeof(tags));
+    if (dynamic.p_type != PT_DYNAMIC || dynamic.p_filesz < sizeof(tags)) return;
+    tags[0].d_tag = DT_FLAGS_1;
+    tags[0].d_un.d_val = DF_1_NOW | DF_1_NODELETE;
+    tags[1].d_tag = DT_FINI;
+    tags[1].d_un.d_ptr = *target;
+    tags[2].d_tag = DT_FINI_ARRAYSZ;
+    tags[2].d_un.d_val = size;
+    tags[3].d_tag = DT_FINI_ARRAY;
+    tags[3].d_un.d_ptr = slots;
+    const auto parse = [&] {
+        std::memcpy(bytes.data() + dynamic.p_offset, tags, sizeof(tags));
+        return ElfImage::parse(bytes, "fini.so");
+    };
+    const auto image = parse();
+    CHECK_RESULT(image);
+    if (image.ok()) {
+        CHECK(image.value().nodelete());
+        CHECK(image.value().finiFunction() == target);
+        CHECK(image.value().finiArray() == slots);
+        CHECK_EQ(image.value().finiArraySize(), size);
+    }
+    const auto reject = [&](size_t index, int64_t tag, uint64_t value) {
+        const auto original = tags[index];
+        tags[index].d_tag = tag;
+        tags[index].d_un.d_val = value;
+        const auto bad = parse();
+        CHECK(!bad.ok() && bad.error().code == ErrorCode::InvalidArgument);
+        tags[index] = original;
+    };
+    reject(1, DT_FINI, slots); // readable data, not code
+    reject(1, DT_FINI, *target + 1);
+    reject(2, DT_FLAGS, 0); // missing size
+    reject(3, DT_NULL, 0); // missing address
+    reject(2, DT_FINI_ARRAYSZ, size - 1);
+    reject(2, DT_FINI_ARRAYSZ, UINT64_MAX - sizeof(Elf64_Addr) + 1);
+    reject(3, DT_FINI_ARRAY, slots + 1);
+    reject(3, DT_FINI_ARRAY, UINT64_MAX - sizeof(Elf64_Addr) + 1);
+    tags[0].d_un.d_val = DF_1_NOW;
+    tags[2].d_un.d_val = 0;
+    const auto empty = parse();
+    CHECK_RESULT(empty);
+    if (empty.ok()) {
+        CHECK(!empty.value().nodelete());
+        CHECK_EQ(empty.value().finiArraySize(), 0);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -190,6 +256,7 @@ int main() {
     if (android_relr.ok()) CHECK(android_relr.value().initArray().has_value());
     if (android_relr.ok() && android_relr.value().initArray().has_value()) {
         const ElfImage& parsed = android_relr.value();
+        checkFinalizers(parsed);
         CHECK_EQ(parsed.initArraySize(), constructors * sizeof(uint64_t));
         for (uint64_t index = 0; index < parsed.initArraySize() / sizeof(uint64_t); ++index) {
             const uint64_t slot = *parsed.initArray() + index * sizeof(uint64_t);

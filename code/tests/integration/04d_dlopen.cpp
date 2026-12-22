@@ -221,6 +221,195 @@ void checkOpenFlags(RuntimeInstance &instance, uint64_t libdl, GuestVA open, Gue
 	if (count.ok()) CHECK_EQ(call(instance, count.value()), 1u);
 }
 
+void testLibraryLifetime()
+{
+	RuntimeConfig config;
+	config.library_search_paths = { DUCKEMU_SO_DIR };
+	auto created = RuntimeInstance::create(config);
+	CHECK_RESULT(created);
+	if (!created.ok()) return;
+	auto &instance = *created.value();
+	auto libdl = instance.loadLibrary(std::string(DUCKEMU_ROM_BOOTSTRAP) + "/libdl.so");
+	auto preload = instance.loadLibrary(soPath("libdev.so"));
+	CHECK_RESULT(libdl);
+	CHECK_RESULT(preload);
+	if (!libdl.ok() || !preload.ok()) return;
+
+	const auto open = instance.lookupSymbol(libdl.value(), "dlopen");
+	const auto close = instance.lookupSymbol(libdl.value(), "dlclose");
+	const auto symbol = instance.lookupSymbol(libdl.value(), "dlsym");
+	const auto error = instance.lookupSymbol(libdl.value(), "dlerror");
+	CHECK_RESULT(open);
+	CHECK_RESULT(close);
+	CHECK_RESULT(symbol);
+	CHECK_RESULT(error);
+	if (!open.ok() || !close.ok() || !symbol.ok() || !error.ok()) return;
+	test::VfsProbe probe(instance);
+	if (!probe.initialize()) return;
+	constexpr uint64_t now = 2, no_load = now | 4, nodelete = now | 0x1000;
+	const auto load = [&](const char *name, uint64_t flags) {
+		return test::callGuest(instance, open.value(), { probe.writePath(name), flags });
+	};
+	const auto release = [&](uint64_t handle) {
+		return static_cast<int32_t>(test::callGuest(instance, close.value(), { handle }));
+	};
+	const auto resolve = [&](uint64_t handle, const char *name) {
+		return GuestVA{ test::callGuest(instance, symbol.value(), { handle, probe.writePath(name) }) };
+	};
+	const auto expectError = [&] {
+		CHECK(call(instance, error.value()) != 0);
+		CHECK_EQ(call(instance, error.value()), 0u);
+	};
+	const auto fini = [&] {
+		uint32_t record{};
+		CHECK_RESULT(instance.readMemory(GuestVA{ probe.data }, &record, sizeof(record)));
+		return record;
+	};
+
+	// A matching NOLOAD acquires a reference just like a normal reopen.
+	const auto handle = load("libplug.so", now);
+	CHECK(handle != 0);
+	if (!handle) return;
+	CHECK_EQ(load("libplug.so", now), handle);
+	CHECK_EQ(load("libplug.so", no_load), handle);
+	const auto constructors = [&](uint64_t library) {
+		const auto count = resolve(library, "plugin_constructor_count");
+		CHECK(!count.is_null());
+		return count.is_null() ? 0 : call(instance, count);
+	};
+	const auto record = resolve(handle, "plugin_record_fini");
+	const auto set = resolve(handle, "plugin_set_value");
+	const auto value = resolve(handle, "plugin_value");
+	CHECK(!record.is_null() && !set.is_null() && !value.is_null());
+	if (record.is_null() || set.is_null() || value.is_null()) return;
+	const auto optional = resolve(handle, "plugin_add");
+	CHECK(!optional.is_null());
+	if (!optional.is_null()) CHECK(test::failed(test::callGuest(instance, optional, { 5 })));
+	CHECK_RESULT(instance.callFunction(record, { probe.data }));
+	CHECK_EQ(test::callGuest(instance, set, { 73 }), 73u);
+	for (int i = 0; i < 2; ++i)
+	{
+		CHECK_EQ(release(handle), 0);
+		CHECK_EQ(fini(), 0u);
+		const auto live = resolve(handle, "plugin_value");
+		CHECK_EQ(live.value(), value.value());
+		if (!live.is_null()) CHECK_EQ(call(instance, live), 73u);
+	}
+	CHECK_EQ(constructors(handle), 1u);
+	CHECK_EQ(release(handle), 0);
+	CHECK_EQ(fini(), 213u); // reverse .fini_array, then DT_FINI
+	CHECK(!instance.moduleRange(handle).ok());
+	uint32_t instruction{};
+	CHECK(!instance.readMemory(value, &instruction, sizeof(instruction)).ok());
+	CHECK_EQ(load("libplug.so", no_load), 0u);
+	expectError();
+	CHECK(resolve(handle, "plugin_value").is_null());
+	expectError();
+	CHECK_EQ(release(handle), -1);
+	expectError();
+
+	// A new image starts with its own constructor state. NODELETE keeps it
+	// resident even when its last explicit reference has been closed.
+	const auto fresh = load("libplug.so", nodelete);
+	CHECK(fresh && fresh != handle);
+	if (!fresh) return;
+	const auto reset = resolve(fresh, "plugin_value");
+	const auto keep = resolve(fresh, "plugin_record_fini");
+	CHECK(!reset.is_null() && !keep.is_null());
+	if (reset.is_null() || keep.is_null()) return;
+	CHECK_EQ(call(instance, reset), 42u);
+	CHECK_EQ(constructors(fresh), 1u);
+	const uint32_t zero = 0;
+	CHECK_RESULT(instance.writeMemory(GuestVA{ probe.data }, &zero, sizeof(zero)));
+	const auto update = resolve(fresh, "plugin_set_value");
+	CHECK(!update.is_null());
+	if (update.is_null()) return;
+	CHECK_EQ(test::callGuest(instance, update, { 88 }), 88u);
+	CHECK_RESULT(instance.callFunction(keep, { probe.data }));
+	CHECK_EQ(release(fresh), 0);
+	CHECK_EQ(load("libplug.so", no_load), fresh);
+	CHECK_EQ(release(fresh), 0);
+	CHECK_EQ(fini(), 0u);
+	CHECK_EQ(constructors(fresh), 1u);
+	CHECK_EQ(resolve(fresh, "plugin_value").value(), reset.value());
+	CHECK_EQ(call(instance, reset), 88u);
+	CHECK_EQ(release(fresh), -1);
+	expectError();
+
+	// Closing the guest's reference must not consume the host's preload.
+	CHECK_EQ(load("libdev.so", no_load), preload.value());
+	CHECK_EQ(release(preload.value()), 0);
+	CHECK_EQ(release(preload.value()), -1);
+	expectError();
+	CHECK_RESULT(instance.lookupSymbol(preload.value(), "device_checks"));
+
+	const auto main = test::callGuest(instance, open.value(), { 0, now });
+	CHECK(main != 0);
+	CHECK_EQ(release(main), 0);
+	CHECK_EQ(release(main), -1);
+	expectError();
+
+	// No DTV reclamation yet. A refused final close must leave the caller's
+	// original reference intact, including across a successful NOLOAD pair.
+	const auto tls = load("libtls.so", now);
+	CHECK(tls != 0);
+	if (!tls) return;
+	CHECK_EQ(release(tls), -1);
+	expectError();
+	CHECK_EQ(load("libtls.so", no_load), tls);
+	CHECK_EQ(release(tls), 0);
+	CHECK_EQ(release(tls), -1);
+	expectError();
+	CHECK_RESULT(instance.moduleRange(tls));
+}
+
+void testDependencyLifetime(bool relocation_only)
+{
+	RuntimeConfig config;
+	config.library_search_paths = { DUCKEMU_SO_DIR };
+	auto created = RuntimeInstance::create(config);
+	CHECK_RESULT(created);
+	if (!created.ok()) return;
+	auto &instance = *created.value();
+	const auto libdl = instance.loadLibrary(std::string(DUCKEMU_ROM_BOOTSTRAP) + "/libdl.so");
+	CHECK_RESULT(libdl);
+	if (!libdl.ok()) return;
+	const auto open = instance.lookupSymbol(libdl.value(), "dlopen");
+	const auto close = instance.lookupSymbol(libdl.value(), "dlclose");
+	const auto symbol = instance.lookupSymbol(libdl.value(), "dlsym");
+	CHECK_RESULT(open);
+	CHECK_RESULT(close);
+	CHECK_RESULT(symbol);
+	if (!open.ok() || !close.ok() || !symbol.ok()) return;
+	test::VfsProbe probe(instance);
+	if (!probe.initialize()) return;
+	constexpr uint64_t now = 2;
+	const auto provider = test::callGuest(instance, open.value(), { probe.writePath("libb.so"), now });
+	CHECK(provider != 0);
+	if (!provider) return;
+
+	// libdlcaller needs libb without a b_add relocation. libplug has only
+	// the weak relocation, which must not broaden its dlsym search scope.
+	const auto name = relocation_only ? "libplug.so" : "libdlcaller.so";
+	const auto user = test::callGuest(instance, open.value(), { probe.writePath(name), now });
+	CHECK(user != 0 && user != provider);
+	if (!user) return;
+	CHECK_EQ(test::callGuest(instance, close.value(), { provider }), 0u);
+	const auto retained = instance.moduleRange(provider);
+	CHECK_RESULT(retained);
+	if (!retained.ok()) return;
+	const auto resolve = [&](const char *entry) {
+		return GuestVA{ test::callGuest(instance, symbol.value(), { user, probe.writePath(entry) }) };
+	};
+	if (relocation_only) CHECK(resolve("b_add").is_null());
+	const auto add = resolve(relocation_only ? "plugin_add" : "b_add");
+	CHECK(!add.is_null());
+	if (!add.is_null()) CHECK_EQ(test::callGuest(instance, add, { 5 }), 12u);
+	CHECK_EQ(test::callGuest(instance, close.value(), { user }), 0u);
+	CHECK(!instance.moduleRange(user).ok());
+	CHECK(!instance.moduleRange(provider).ok());
+}
+
 void testHandleDependencyLookup(bool source_only)
 {
 	RuntimeConfig config;
@@ -1162,6 +1351,9 @@ namespace.hidden.search.paths = /shared/lib64
 	CHECK_RESULT(libdl);
 	if (libdl.ok())
 	{
+		const auto reopen = instance.lookupSymbol(caller.value(), "reopen_reserved");
+		CHECK_RESULT(reopen);
+		if (reopen.ok()) CHECK_EQ(call(instance, reopen.value()), 0u);
 		const auto plugin = instance.lookupSymbol(caller.value(), "module_path_plugin");
 		CHECK_RESULT(plugin);
 		if (!plugin.ok())
@@ -1910,8 +2102,7 @@ int main(int argc, char** argv)
 	CHECK_EQ(call(instance, call_plugin_value.value()), 42u);
 	CHECK_EQ(call(instance, call_plugin_value.value()), 42u);
 
-	// Reopening the already loaded soname is idempotent and dlclose is a
-	// no-op for the module's lifetime.
+	// Closing the second reference must leave the first one callable.
 	CHECK_EQ(call(instance, reload.value()), 1u);
 	CHECK_EQ(countLoads(module_events, "libplug.so"), 1u);
 	CHECK_EQ(call(instance, call_plugin_value.value()), 42u);
@@ -1936,6 +2127,9 @@ int main(int argc, char** argv)
 	testHandleLookupGraph();
 	testUnsupportedLinkerEntry(false);
 	testUnsupportedLinkerEntry(true);
+	testLibraryLifetime();
+	testDependencyLifetime(false);
+	testDependencyLifetime(true);
 	testHandleDependencyLookup(source_only);
 	if (!source_only) testNamespaces();
 	return test::finish("04d_dlopen");

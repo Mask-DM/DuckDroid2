@@ -2663,6 +2663,13 @@ JavaUsage JavaWorld::javaUsage() const
 	return usage;
 }
 
+bool JavaWorld::hasNativeInRange(uint64_t base, uint64_t span) const
+{
+	return std::any_of(methods_.begin(), methods_.end(), [=](const MethodRecord &method) {
+		return method.native_address && method.native_address >= base && method.native_address - base < span;
+	});
+}
+
 uint64_t JavaWorld::registeredNativeCount() const
 {
 	return std::count_if(methods_.begin(), methods_.end(),

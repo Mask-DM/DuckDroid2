@@ -1714,6 +1714,9 @@ int main()
 	auto native = world.declareMethod(box, "nativeOne", "()I", true, {});
 	CHECK_RESULT(native);
 	CHECK_RESULT(world.registerNative(box, "nativeOne", "()I", 0x1234));
+	CHECK(world.hasNativeInRange(0x1234, 1));
+	CHECK(!world.hasNativeInRange(0x1200, 0x34));
+	CHECK(!world.hasNativeInRange(0x1234, 0));
 	CHECK(!world.registerNative(box, "nativeOne", "()I", 0).ok());
 	const MethodRecord *native_record = world.method(native.value());
 	CHECK(native_record != nullptr && native_record->native_address == 0x1234);

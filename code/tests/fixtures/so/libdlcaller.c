@@ -179,8 +179,7 @@ int open_missing(void)
 	return 1;
 }
 
-// 1: reopening an already loaded library yields the same handle, and dlclose
-// does not unload it (the next call_plugin_value still works).
+// The original reference keeps the plugin live after closing the second.
 int reload_same_handle(void)
 {
 	void *again = __loader_dlopen("libplug.so", RTLD_NOW, __builtin_return_address(0));
@@ -188,8 +187,7 @@ int reload_same_handle(void)
 	{
 		return 0;
 	}
-	__loader_dlclose(again);
-	return 1;
+	return __loader_dlclose(again) == 0;
 }
 
 static void *open_in_namespace(const char *name, android_namespace_t *namespace)
@@ -633,6 +631,39 @@ int reserved_address_checks(void)
 	    *occupied != sentinel)
 	{
 		return 8;
+	}
+	return 0;
+}
+
+static int try_close_in_callback(struct dl_phdr_info *info, unsigned long size, void *handle)
+{
+	(void)info;
+	(void)size;
+	// A balanced reopen is safe. Releasing the last reference would
+	// invalidate the program headers borrowed by the ongoing traversal.
+	void *self = __loader_dlopen("libdlcaller.so", RTLD_NOW | RTLD_NOLOAD, __builtin_return_address(0));
+	if (!self || __loader_dlclose(self) != 0) return -1;
+	__loader_dlerror();
+	return __loader_dlclose(handle) == -1 && __loader_dlerror() ? 1 : -1;
+}
+
+// Run with libdl's CFI table published. A stale entry blocks reuse of this
+// exact address even if the old handle has already disappeared.
+int reopen_reserved(void)
+{
+	android_namespace_t *probe = __loader_android_get_exported_namespace("probe");
+	void *begin = reserve_pages();
+	if (!probe || !begin) return 1;
+	for (unsigned round = 0; round < 2; ++round)
+	{
+		void *handle = open_reserved(probe, begin, RESERVATION_SIZE);
+		if (!handle) return 2 + 10 * round;
+		if (__loader_dl_iterate_phdr(reservation_phdr, begin) != PHDR_MATCH) return 3;
+		if (__loader_dl_iterate_phdr(try_close_in_callback, handle) != 1) return 4;
+		int (*value)(void) = (int (*)(void))__loader_dlsym(handle, "plugin_value", __builtin_return_address(0));
+		if (!value || value() != 42) return 5;
+		if (__loader_dlclose(handle) != 0) return 6;
+		if (__loader_dl_iterate_phdr(reservation_phdr, begin) != 0) return 7;
 	}
 	return 0;
 }

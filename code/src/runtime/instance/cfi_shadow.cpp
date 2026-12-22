@@ -23,6 +23,7 @@ class CFIShadowWriter : public CFIShadow
 
 	Result<void> publish(RuntimeMemory &memory, GuestVA shadow,
 		const loader::Module &module, const loader::ModuleLoader &modules);
+	Result<void> invalidate(RuntimeMemory &memory, GuestVA shadow, const loader::Module &module);
 
     private:
 	uint64_t first_offset_ = 0;
@@ -33,9 +34,10 @@ class CFIShadowWriter : public CFIShadow
 		return entries_.data() + (MemToShadowOffset(address) - first_offset_) / sizeof(uint16_t);
 	}
 
+	Result<GuestVA> prepare(GuestVA shadow, const loader::Module &module);
 	void AddConstant(uintptr_t begin, uintptr_t end, uint16_t value);
 	void AddUnchecked(uintptr_t begin, uintptr_t end);
-	[[maybe_unused]] void AddInvalid(uintptr_t begin, uintptr_t end);
+	void AddInvalid(uintptr_t begin, uintptr_t end);
 	void Add(uintptr_t begin, uintptr_t end, uintptr_t cfi_check);
 };
 
@@ -44,8 +46,7 @@ class CFIShadowWriter : public CFIShadow
 #include <linker_cfi.inc>
 #undef CHECK
 
-Result<void> CFIShadowWriter::publish(RuntimeMemory &memory, GuestVA shadow,
-	const loader::Module &module, const loader::ModuleLoader &modules)
+Result<GuestVA> CFIShadowWriter::prepare(GuestVA shadow, const loader::Module &module)
 {
 	const uint64_t begin = module.base;
 	const uint64_t end = begin + module.span;
@@ -56,9 +57,27 @@ Result<void> CFIShadowWriter::publish(RuntimeMemory &memory, GuestVA shadow,
 
 	first_offset_ = MemToShadowOffset(begin);
 	const size_t bytes = MemToShadowOffset(end - 1) + sizeof(uint16_t) - first_offset_;
-	const GuestVA destination{ shadow.value() + first_offset_ };
 	entries_.resize(bytes / sizeof(uint16_t));
-	if (auto read = memory.read(destination, entries_.data(), bytes); !read.ok())
+	return GuestVA{ shadow.value() + first_offset_ };
+}
+
+Result<void> CFIShadowWriter::invalidate(RuntimeMemory &memory, GuestVA shadow, const loader::Module &module)
+{
+	auto destination = prepare(shadow, module);
+	if (!destination.ok()) return destination.error();
+	AddInvalid(module.base, module.base + module.span);
+	return memory.write(destination.value(), entries_.data(), entries_.size() * sizeof(uint16_t));
+}
+
+Result<void> CFIShadowWriter::publish(RuntimeMemory &memory, GuestVA shadow,
+	const loader::Module &module, const loader::ModuleLoader &modules)
+{
+	auto destination = prepare(shadow, module);
+	if (!destination.ok()) return destination.error();
+	const uint64_t begin = module.base;
+	const uint64_t end = begin + module.span;
+	const size_t bytes = entries_.size() * sizeof(uint16_t);
+	if (auto read = memory.read(destination.value(), entries_.data(), bytes); !read.ok())
 	{
 		return read.error();
 	}
@@ -95,9 +114,28 @@ Result<void> CFIShadowWriter::publish(RuntimeMemory &memory, GuestVA shadow,
 			return Error{ ErrorCode::Unsupported, "CFI check offset overflow: " + module.soname };
 		}
 	}
-	return memory.write(destination, entries_.data(), bytes);
+	return memory.write(destination.value(), entries_.data(), bytes);
 }
 } // namespace
+
+Result<void> RuntimeInstance::Impl::removeCfiShadow(const loader::Module &module)
+{
+	// The cursor tracks the scanned registry prefix even before the first
+	// __cfi_check. Erasing a member shifts every following entry one slot.
+	const auto &loaded = modules->registry().modules();
+	const auto it = std::find_if(loaded.begin(), loaded.end(),
+		[&module](const auto &entry) { return entry.get() == &module; });
+	if (it == loaded.end()) return Error{ ErrorCode::Internal, "unregistered CFI module" };
+	if (static_cast<size_t>(it - loaded.begin()) >= cfi_module_count) return {};
+	if (cfi_shadow.value() != 0 && !module.is_virtual && module.span != 0)
+	{
+		CFIShadowWriter writer;
+		auto invalidated = writer.invalidate(memory, cfi_shadow, module);
+		if (!invalidated.ok()) return invalidated.error();
+	}
+	--cfi_module_count;
+	return {};
+}
 
 Result<void> RuntimeInstance::Impl::updateCfiShadow(const GuestCall &call_guest)
 {
@@ -141,7 +179,6 @@ Result<void> RuntimeInstance::Impl::updateCfiShadow(const GuestCall &call_guest)
 		cfi_shadow = mapping.value();
 	}
 	CFIShadowWriter writer;
-	// Only failed loads are erased. Completed modules remain registered on dlclose.
 	for (; cfi_module_count < loaded.size(); ++cfi_module_count)
 	{
 		const auto &module = *loaded[cfi_module_count];

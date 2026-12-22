@@ -78,6 +78,7 @@ struct RuntimeInstance::Impl : loader::DlService
 	GuestVA cfi_shadow;
 	size_t cfi_module_count = 0;
 	bool cfi_initialized = false;
+	uint64_t main_program_opens = 0;
 	State state = State::Created;
 	std::atomic<uint32_t> tracer_pid{ 0 };
 	std::atomic<bool> ptrace_stopped{ false };
@@ -121,16 +122,15 @@ struct RuntimeInstance::Impl : loader::DlService
 		const GuestCall &call_guest);
 	Result<GuestVA> ensureTlsIndexScratch();
 	Result<void> updateCfiShadow(const GuestCall &call_guest);
+	Result<void> removeCfiShadow(const loader::Module &module);
 	void finalizeStaticTlsIfReady();
 	bool address(uint64_t address,
 		loader::DlModuleInfo &module,
 		std::string &symbol_name,
 		uint64_t &symbol_address) override;
 	std::vector<loader::DlModuleInfo> moduleList() override;
-	void close(uint64_t handle) override
-	{
-		(void)handle;
-	}
+	Result<void> close(uint64_t handle, bool allow_unload, const GuestCall &call_guest) override;
+	Result<void> runDestructors(const loader::Module &module, const GuestCall &call_guest);
 
 	struct DebugTargetAdapter final : debug::Target
 	{

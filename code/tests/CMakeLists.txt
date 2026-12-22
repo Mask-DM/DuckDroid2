@@ -166,7 +166,7 @@ add_custom_command(
     OUTPUT "${DUCKEMU_SO_BUILD_DIR}/libplug.so"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${DUCKEMU_SO_BUILD_DIR}"
     COMMAND ${DUCKEMU_CLANG_EXECUTABLE} ${DUCKEMU_GUEST_SO_FLAGS}
-            -Wl,-soname,libplug.so "${DUCKEMU_SO_SOURCE_DIR}/libplug.c"
+            -Wl,-soname,libplug.so,--fini=plugin_fini_tail "${DUCKEMU_SO_SOURCE_DIR}/libplug.c"
             -o "${DUCKEMU_SO_BUILD_DIR}/libplug.so"
     DEPENDS "${DUCKEMU_SO_SOURCE_DIR}/libplug.c"
     COMMENT "Building guest .so libplug.so")

@@ -327,8 +327,10 @@ Result<void> ModuleLoader::linkNamespaces(uint64_t from, uint64_t to, std::strin
 
 Result<uint64_t> ModuleLoader::load(std::string_view path)
 {
-	return loadResolvedPath(canonicalPath(std::string(path)), guest_path_resolver_ ? "default" : "",
+	auto loaded = loadResolvedPath(canonicalPath(std::string(path)), guest_path_resolver_ ? "default" : "",
 		{}, {}, nullptr, PathOrigin::HostPreload);
+	if (loaded.ok()) registry_.findByHandle(loaded.value())->pinned = true;
+	return loaded;
 }
 
 Result<uint64_t> ModuleLoader::loadByName(std::string_view name, const Module *caller,
@@ -682,16 +684,23 @@ Result<Module *> ModuleLoader::loadImage(const std::string &path, ElfImage parse
 	{
 		const uint64_t start = options.reserved_address.value();
 		const uint64_t size = options.reserved_size;
-		const auto reservation = memory_.regionAt(options.reserved_address);
+		const auto invalid = [&]() {
+			return Error{ ErrorCode::InvalidArgument, module.soname + ": invalid or too small reserved mapping" };
+		};
 		if (start < lowest_page || start % kGuestPageSize != 0 || size % kGuestPageSize != 0 ||
 			(start - lowest_page) % module.align != 0 || module.span - lowest_page > size ||
-			!reservation || !reservation->guest_anonymous || reservation->perms != PermNone ||
-			!reservation->contains(start, size))
+			start > UINT64_MAX - size) return invalid();
+		// dlclose restores each PT_LOAD separately. Validate every region,
+		// including gaps between segments, before replacing any page.
+		for (uint64_t cursor = start; cursor < start + size; )
 		{
-			return Error{ ErrorCode::InvalidArgument, module.soname + ": invalid or too small reserved mapping" };
+			const auto region = memory_.regionAt(GuestVA{ cursor });
+			if (!region || !region->guest_anonymous || region->perms != PermNone ||
+				(module.reservation_name && *module.reservation_name != region->name)) return invalid();
+			if (!module.reservation_name) module.reservation_name = region->name;
+			cursor = region->end();
 		}
 		module.base = start - lowest_page;
-		module.reservation_name = reservation->name;
 	}
 	else
 	{
@@ -922,6 +931,11 @@ Result<Module *> ModuleLoader::loadImage(const std::string &path, ElfImage parse
 						    0 };
 	registered.init_array = GuestVA{ elf.initArray().has_value() ? registered.base + *elf.initArray() : 0 };
 	registered.init_array_size = elf.initArraySize();
+	if (const auto address = elf.finiFunction()) registered.fini_function = GuestVA{ registered.base + *address };
+	if (const auto address = elf.finiArray()) registered.fini_array = GuestVA{ registered.base + *address };
+	registered.fini_array_size = elf.finiArraySize();
+	// libc owns the live thread state and libdl publishes the process CFI table.
+	registered.pinned = elf.nodelete() || registered.soname == "libc.so" || registered.soname == "libdl.so";
 	registered.state = ModuleState::Loaded;
 
 	collectInitializers(registered);
@@ -1077,6 +1091,47 @@ Result<void> ModuleLoader::mapSegments(Module &module, const ElfImage &image, co
 			}
 		}
 	}
+	return {};
+}
+
+void ModuleLoader::retainIfuncProvider(const IfuncFixup &fixup, GuestVA implementation)
+{
+	// A resolver can select code in a different DSO from the resolver itself.
+	if (auto *requester = registry_.findContaining(fixup.place.value()))
+		requester->retainProvider(registry_.findContaining(implementation.value()));
+}
+
+std::vector<Module *> ModuleLoader::unloadOrder(Module &closing) const
+{
+	// Mark live roots with the last open of 'closing' omitted. Visiting the
+	// remaining closure in reverse postorder handles shared edges and cycles.
+	std::unordered_set<uint64_t> visited;
+	std::vector<Module *> order;
+	const auto visit = [&](auto &self, Module *module, bool collect) -> void {
+		if (!module || !visited.insert(module->handle).second) return;
+		for (const auto child : module->dependencies) self(self, registry_.findByHandle(child), collect);
+		for (const auto owner : module->providers) self(self, registry_.findByHandle(owner), collect);
+		if (collect) order.push_back(module);
+	};
+	for (const auto &root : registry_.modules())
+	{
+		if (root->pinned || root->is_virtual || (root.get() != &closing && root->guest_opens))
+			visit(visit, root.get(), false);
+	}
+	visit(visit, &closing, true);
+	std::reverse(order.begin(), order.end());
+	return order;
+}
+
+Result<void> ModuleLoader::unmapModule(const Module &module)
+{
+	if (auto released = unmapSegments(module); !released.ok()) return released.error();
+	if (module.owns_phdr)
+	{
+		auto released = memory_.unmap(module.phdr, pageUp(module.phnum * sizeof(Elf64_Phdr)));
+		if (!released.ok()) return released.error();
+	}
+	registry_.erase(module.handle);
 	return {};
 }
 

@@ -149,6 +149,22 @@ class ElfImage
 	{
 		return init_array_size_;
 	}
+	[[nodiscard]] bool nodelete() const
+	{
+		return nodelete_;
+	}
+	[[nodiscard]] std::optional<uint64_t> finiFunction() const
+	{
+		return fini_function_;
+	}
+	[[nodiscard]] std::optional<uint64_t> finiArray() const
+	{
+		return fini_array_;
+	}
+	[[nodiscard]] uint64_t finiArraySize() const
+	{
+		return fini_array_size_.value_or(0);
+	}
 
     private:
 	ElfImage() = default;
@@ -173,6 +189,10 @@ class ElfImage
 	std::optional<uint64_t> init_function_;
 	std::optional<uint64_t> init_array_;
 	uint64_t init_array_size_ = 0;
+	bool nodelete_ = false;
+	std::optional<uint64_t> fini_function_;
+	std::optional<uint64_t> fini_array_;
+	std::optional<uint64_t> fini_array_size_;
 };
 
 } // namespace duckemu::runtime::loader

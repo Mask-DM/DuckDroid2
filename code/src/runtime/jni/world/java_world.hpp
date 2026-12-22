@@ -233,6 +233,7 @@ class JavaWorld
 	// Dispatch a callable shim using the runtime receiver, including inherited JNI IDs.
 	Result<uint64_t> invokeShim(const MethodRecord &method, InvokeContext &call);
 	[[nodiscard]] uint64_t registeredNativeCount() const;
+	[[nodiscard]] bool hasNativeInRange(uint64_t base, uint64_t span) const;
 	[[nodiscard]] JavaUsage javaUsage() const;
 	[[nodiscard]] const FieldRecord *field(uint64_t field_id) const;
 	// Member ids declared by this class itself (not its superclasses), in

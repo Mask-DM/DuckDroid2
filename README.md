@@ -153,6 +153,8 @@ MCP 系统调用摘要中的 `scope=mcp_instance_only` 表示只统计当前服�
 
 客体用显式路径调用 `dlopen` 时，指向同一文件的硬链接和改名后的路径可以复用原模块。原路径换成不同文件后，`RTLD_NOLOAD` 不会误取旧句柄。详见[运行时契约](docs/runtime-contract.md)。
 
+成功的 `RTLD_NOLOAD` 也需要配对 `dlclose`。模块不再被其他引用或依赖保留时，框架执行 ELF 析构函数并回收映射。固定驻留、线程局部存储和 JNI 回调的限制见[动态库的引用和卸载](docs/runtime-contract.md#动态库的引用和卸载)。
+
 客体只传文件名调用 `dlopen` 时，框架保留原有的 ELF 库名（`DT_SONAME`）匹配和文件搜索顺序。正常查找未命中，且当前命名空间内只有一个可见的已加载模块使用该文件名时，框架复用原句柄。可在同一请求中核对 `registered_file / reused` 和 `dlopen / ok`。显式路径、强制加载和 `DT_NEEDED` 依赖解析均不采用这条补充规则。详见[文件名复用条件](code/tools/art/README.md#reopening-a-mapped-filename)。
 
 目标 SO 的自然执行须核对运行路径、文件哈希和库内指令执行证据。原包持续运行还须确认 `Application.attach` 和 `onCreate()` 完成，并验证同一运行实例的后续响应。具体标准见[分层验收](docs/runtime-contract.md#初始化分层验收)。性能比较以相同执行结果为前提。

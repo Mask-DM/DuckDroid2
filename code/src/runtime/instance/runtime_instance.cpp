@@ -109,6 +109,7 @@ Result<uint64_t> RuntimeInstance::Impl::open(std::string_view name, uint64_t cal
 	// scope, which symbol() maps back to lookupGlobal.
 	if (name.empty())
 	{
+		++main_program_opens;
 		load_trace.finish(ErrorCode::Ok);
 		return loader::kMainProgramHandle;
 	}
@@ -147,6 +148,7 @@ Result<uint64_t> RuntimeInstance::Impl::open(std::string_view name, uint64_t cal
 		{
 			return failed(implementation.error());
 		}
+		modules->retainIfuncProvider(fixup, implementation.value());
 		const uint64_t value = implementation.value().value() + fixup.addend;
 		if (auto written = memory.write(fixup.place, &value, sizeof(value)); !written.ok())
 		{
@@ -175,9 +177,89 @@ Result<uint64_t> RuntimeInstance::Impl::open(std::string_view name, uint64_t cal
 		}
 	}
 
+	// Count only completed opens, including successful NOLOAD and reuse.
+	auto *module = modules->registry().findByHandle(loaded.value());
+	++module->guest_opens;
+	module->pinned |= options.nodelete;
 	// JNI_OnLoad is not called: only System.loadLibrary invokes it.
 	load_trace.finish(ErrorCode::Ok);
 	return loaded.value();
+}
+
+Result<void> RuntimeInstance::Impl::runDestructors(const loader::Module &module, const GuestCall &call_guest)
+{
+	auto invoke = [&](uint64_t address) -> Result<void> {
+		if (!address || address == UINT64_MAX) return {};
+		auto called = call_guest(GuestVA{ address }, {});
+		if (!called.ok()) return called.error();
+		return {};
+	};
+	for (size_t remaining = module.fini_array_size; remaining; remaining -= sizeof(uint64_t))
+	{
+		uint64_t address = 0;
+		const GuestVA slot{ module.fini_array.value() + remaining - sizeof(address) };
+		if (auto read = memory.read(slot, &address, sizeof(address)); !read.ok()) return read.error();
+		if (auto result = invoke(address); !result.ok()) return result.error();
+	}
+	return invoke(module.fini_function.value());
+}
+
+Result<void> RuntimeInstance::Impl::close(uint64_t handle, bool allow_unload, const GuestCall &call_guest)
+{
+	if (state != State::Ready)
+		return Error{ ErrorCode::InvalidArgument, "dlclose: instance is not ready" };
+	if (handle == loader::kMainProgramHandle && main_program_opens)
+	{
+		--main_program_opens;
+		return {};
+	}
+
+	auto *module = modules->registry().findByHandle(handle);
+	if (!module || !module->guest_opens)
+		return Error{ ErrorCode::InvalidArgument, "dlclose: invalid or already closed handle" };
+	if (module->guest_opens > 1 || module->pinned || module->is_virtual)
+	{
+		--module->guest_opens;
+		return {};
+	}
+
+	const auto order = modules->unloadOrder(*module);
+	if (!allow_unload && !order.empty())
+		return Error{ ErrorCode::Unsupported, "dlclose: unloading inside a loader callback is unsupported" };
+	// Check the entire closure before consuming the handle or calling any fini.
+	for (const auto *entry : order)
+	{
+		if (entry->has_tls)
+			return Error{ ErrorCode::Unsupported, "dlclose: PT_TLS unload is unsupported: " + entry->soname };
+		if (jni && jni->world().hasNativeInRange(entry->base, entry->span))
+			return Error{ ErrorCode::Unsupported, "dlclose: JNI methods still registered: " + entry->soname };
+		if (!call_guest && (entry->fini_function.value() || entry->fini_array_size))
+			return Error{ ErrorCode::Unsupported, "dlclose: missing guest call path" };
+	}
+	--module->guest_opens;
+	// Guest destructors have irreversible side effects. A partial teardown
+	// must not leave an instance that can re-run them or reuse stale code.
+	auto failed = [this](const Error &error) -> Result<void> {
+		state = State::Faulted;
+		return Error{ error.code == ErrorCode::Timeout ? ErrorCode::Timeout : ErrorCode::EmulationFault,
+			"dlclose: " + error.message };
+	};
+	for (const auto *entry : order)
+	{
+		if (auto done = runDestructors(*entry, call_guest); !done.ok()) return failed(done.error());
+	}
+	// A finalizer may itself register a native entry point.
+	for (const auto *entry : order)
+	{
+		if (jni && jni->world().hasNativeInRange(entry->base, entry->span))
+			return failed(Error{ ErrorCode::EmulationFault, "JNI method registered during teardown: " + entry->soname });
+	}
+	for (const auto *entry : order)
+	{
+		if (auto cleared = removeCfiShadow(*entry); !cleared.ok()) return failed(cleared.error());
+		if (auto released = modules->unmapModule(*entry); !released.ok()) return failed(released.error());
+	}
+	return {};
 }
 
 Result<GuestVA> RuntimeInstance::Impl::resolveIfunc(GuestVA resolver, const GuestCall &call_guest)
@@ -965,6 +1047,7 @@ Result<RuntimeInstance::ProcessClone> RuntimeInstance::createProcessClone(thread
 	instance->impl_->cfi_shadow = impl_->cfi_shadow;
 	instance->impl_->cfi_module_count = impl_->cfi_module_count;
 	instance->impl_->cfi_initialized = impl_->cfi_initialized;
+	instance->impl_->main_program_opens = impl_->main_program_opens;
 	instance->impl_->files->copyProcessStateFrom(*impl_->files);
 	instance->impl_->process_manager->inheritForkState(*impl_->process_manager);
 	if (auto restored = instance->impl_->memory.copyFrom(impl_->memory, RuntimeMemory::CopyMode::Fork);
@@ -1248,6 +1331,7 @@ Result<RuntimeInstance::LibraryLoadInfo> RuntimeInstance::loadModule(std::string
 		}
 		const uint64_t value = call.value().return_value + fixup.addend;
 		auto execution = impl_->scheduler->lockExecution();
+		impl_->modules->retainIfuncProvider(fixup, GuestVA{ call.value().return_value });
 		auto written = impl_->memory.write(fixup.place, &value, sizeof(value));
 		if (!written.ok())
 		{

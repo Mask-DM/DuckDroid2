@@ -70,6 +70,11 @@ class ModuleLoader
 	// Ordinary dlopen inherits the namespace of the calling module.
 	[[nodiscard]] Result<uint64_t> loadByName(std::string_view name, const Module *caller,
 		const DlOpenOptions &options = {}, observer::LoadTrace *trace = nullptr);
+	// Plan against the remaining roots before consuming a final reference.
+	// Callers keep the module graph stable while running all destructors.
+	[[nodiscard]] std::vector<Module *> unloadOrder(Module &closing) const;
+	[[nodiscard]] Result<void> unmapModule(const Module &module);
+	void retainIfuncProvider(const IfuncFixup &fixup, GuestVA implementation);
 	using GuestPathResolver = std::function<Result<std::string>(std::string_view, std::string *)>;
 	void setInitialization(const std::shared_ptr<Initialization> &init) { initialization_ = init; }
 	void setLinkerConfig(LinkerConfig config, GuestPathResolver resolve_path);

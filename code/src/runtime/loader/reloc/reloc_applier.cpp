@@ -151,6 +151,7 @@ Result<void> RelocApplier::applyOne(Module &module, const ElfRelocation &relocat
 				return Error{ resolved.error().code, resolved.error().message };
 			}
 
+			module.retainProvider(resolved.value().owner);
 			target = resolved.value().address;
 			is_ifunc = resolved.value().type == kSttGnuIfunc;
 
@@ -196,6 +197,7 @@ Result<void> RelocApplier::applyOne(Module &module, const ElfRelocation &relocat
 			return tls.error();
 		}
 		const TlsReference &reference = tls.value();
+		module.retainProvider(reference.owner);
 
 		if (relocation.type == kRAarch64TlsTprel64)
 		{

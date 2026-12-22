@@ -76,6 +76,7 @@ FIELD(kModuleFirstGeneration, TlsModule, first_generation);
 FIELD(kModuleSoinfoPtr, TlsModule, soinfo_ptr);
 
 ABI(kRtldNoLoad, RTLD_NOLOAD);
+ABI(kRtldNodelete, RTLD_NODELETE);
 ABI(kRtldValidFlags, RTLD_NOW | RTLD_LAZY | RTLD_LOCAL | RTLD_GLOBAL | RTLD_NODELETE | RTLD_NOLOAD);
 ABI(kDlExtReservedAddress, ANDROID_DLEXT_RESERVED_ADDRESS);
 ABI(kDlExtForceLoad, ANDROID_DLEXT_FORCE_LOAD);

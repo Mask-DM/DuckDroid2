@@ -61,6 +61,8 @@ struct DlStubState
 	DlService *service = nullptr;
 	// Recursive: a constructor run by dlopen may itself call dlopen.
 	std::recursive_mutex mutex;
+	bool callback_active = false;
+	bool closing = false;
 	std::atomic<int32_t> target_sdk{ kCurrentTargetSdk };
 	// Immutable module/symbol names are independent of callback frames and
 	// replaceable error text. Values, including guest addresses, survive fork.
@@ -228,6 +230,16 @@ Error missingService()
 {
 	return Error{ ErrorCode::Unsupported, "dynamic linker service is unavailable" };
 }
+
+// Guest callbacks can re-enter libdl. Keep borrowed program headers,
+// resolver addresses and constructor/destructor lists valid until return.
+struct ScopedFlag
+{
+	bool &flag;
+	const bool previous;
+	explicit ScopedFlag(bool &value) : flag(value), previous(value) { flag = true; }
+	~ScopedFlag() { flag = previous; }
+};
 
 struct ScratchFrame
 {
@@ -411,6 +423,11 @@ HostThunk VirtualBionic::makeStub(std::string_view symbol)
 		return HostThunk{ [state, extended](HostCallArgs &args) -> Result<int64_t> {
 			std::lock_guard<std::recursive_mutex> lock(state->mutex);
 			if (!state->service) return missingService();
+			if (state->closing)
+			{
+				recordError(*state, "dlopen during module finalization is unsupported");
+				return 0;
+			}
 			// Both linker entry points take an int in W1, independently of extinfo.
 			const auto mode = static_cast<uint32_t>(args.x[1]);
 			if ((mode & ~kRtldValidFlags) != 0)
@@ -446,6 +463,7 @@ HostThunk VirtualBionic::makeStub(std::string_view symbol)
 			}
 			DlOpenOptions options;
 			options.no_load = (mode & kRtldNoLoad) != 0;
+			options.nodelete = (mode & kRtldNodelete) != 0;
 			if ((flags & kDlExtUseNamespace) != 0)
 			{
 				options.namespace_handle = dlExtWord<kDlExtNamespaceOffset>(info);
@@ -463,6 +481,7 @@ HostThunk VirtualBionic::makeStub(std::string_view symbol)
 				options.reserved_size = size;
 			}
 			options.force_load = (flags & kDlExtForceLoad) != 0;
+			ScopedFlag callback(state->callback_active);
 			auto opened = state->service->open(name, args.x[extended ? 3 : 2], options, args.call_guest);
 			if (!opened.ok())
 			{
@@ -499,6 +518,7 @@ HostThunk VirtualBionic::makeStub(std::string_view symbol)
 				recordError(*state, "dlsym: unreadable symbol");
 				return 0;
 			}
+			ScopedFlag callback(state->callback_active);
 			auto found = state->service->symbol(args.x[0], text.value(), args.thread_pointer, args.call_guest);
 			if (!found.ok())
 			{
@@ -531,7 +551,22 @@ HostThunk VirtualBionic::makeStub(std::string_view symbol)
 		return HostThunk{ [state](HostCallArgs &args) -> Result<int64_t> {
 			std::lock_guard<std::recursive_mutex> lock(state->mutex);
 			if (!state->service) return missingService();
-			state->service->close(args.x[0]);
+			if (state->closing)
+			{
+				recordError(*state, "dlclose inside a loader callback is unsupported");
+				return -1;
+			}
+			ScopedFlag closing(state->closing);
+			const bool allow_unload = !state->callback_active && state->scratch_used == 0;
+			auto closed = state->service->close(args.x[0], allow_unload, args.call_guest);
+			if (!closed.ok())
+			{
+				const auto &error = closed.error();
+				if (error.code == ErrorCode::EmulationFault || error.code == ErrorCode::Timeout)
+					return error;
+				recordError(*state, error.message);
+				return -1;
+			}
 			return 0;
 		} };
 	}
@@ -660,7 +695,7 @@ Result<void> VirtualBionic::inheritRuntimeStateFrom(const VirtualBionic &source)
 		return Error{ ErrorCode::Unsupported, "fork thunk bootstrap configuration differs" };
 	}
 	std::scoped_lock lock(dl_->mutex, source.dl_->mutex);
-	if (source.dl_->scratch_used != 0)
+	if (source.dl_->scratch_used != 0 || source.dl_->callback_active || source.dl_->closing)
 	{
 		return Error{ ErrorCode::Unsupported, "fork inside an active loader callback is unsupported" };
 	}

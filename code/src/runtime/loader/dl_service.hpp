@@ -26,6 +26,7 @@ struct DlOpenOptions
 	bool force_load = false;
 	GuestVA reserved_address;
 	uint64_t reserved_size = 0;
+	bool nodelete = false;
 	bool no_load = false; // RTLD_NOLOAD permits reuse only.
 };
 
@@ -94,9 +95,8 @@ class DlService
 	// dl_iterate_phdr enumeration, in load order.
 	virtual std::vector<DlModuleInfo> moduleList() = 0;
 
-	// dlclose. Reference counts are not modelled: a loaded module stays until
-	// the instance is destroyed.
-	virtual void close(uint64_t handle) = 0;
+	// Only the final guest reference can cause a nested destructor call.
+	virtual Result<void> close(uint64_t handle, bool allow_unload, const GuestCall &call_guest) = 0;
 };
 
 } // namespace duckemu::runtime::loader

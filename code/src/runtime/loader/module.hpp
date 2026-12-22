@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -47,6 +48,14 @@ struct Module
 	ElfVersions versions;
 	std::vector<std::string> needed;
 	std::vector<uint64_t> dependencies;
+	// A relocation may bind outside DT_NEEDED. Keep its owner alive without
+	// extending the dlsym(handle) search scope.
+	std::vector<uint64_t> providers;
+	void retainProvider(const Module *owner)
+	{
+		if (owner && owner != this && std::ranges::find(providers, owner->handle) == providers.end())
+			providers.push_back(owner->handle);
+	}
 
 	// dl_iterate_phdr and AT_PHDR borrow the loaded table when possible.
 	// Only a separate fallback mapping needs its own rollback.
@@ -66,7 +75,12 @@ struct Module
 	GuestVA init_function;
 	GuestVA init_array;
 	uint64_t init_array_size = 0;
-	bool initialized = false;
+	GuestVA fini_function;
+	GuestVA fini_array;
+	uint64_t fini_array_size = 0;
+
+	uint64_t guest_opens = 0;
+	bool pinned = false; // Host root, runtime service or NODELETE.
 
 	ModuleState state = ModuleState::Loading;
 

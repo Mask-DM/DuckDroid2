@@ -366,11 +366,27 @@ Worker 在运行实例销毁后、结束状态前向标准错误写入一条 `in
 
 APK 内嵌库和显式资产还要匹配同一安装索引中的同一条目。不同名称指向相同 ZIP 头时，新名称仍须通过成员校验。未配置链接器命名空间时，显式路径按宿主路径解析。宿主 `RuntimeInstance::loadLibrary` 对不同路径的普通文件保留按 SONAME 合并的兼容行为。见 [04d_dlopen](../code/tests/integration/04d_dlopen.cpp) 和 [10g_apk_install](../code/tests/integration/10g_apk_install.cpp)。
 
-`dlopen` 和 `android_dlopen_ext` 按 Android 15 的 `dlfcn.h` 检查普通标志位，未知位导致空句柄和可由 `dlerror()` 读取的错误。`RTLD_NOLOAD` 仅复用当前调用方可见且已映射的库。磁盘上存在同名文件不会触发新映射或构造函数。该行为不保证 `RTLD_NODELETE`、全局符号作用域或卸载引用计数与系统链接器完全一致。
+`dlopen` 和 `android_dlopen_ext` 按 Android 15 的 `dlfcn.h` 检查普通标志位，未知位导致空句柄和可由 `dlerror()` 读取的错误。`RTLD_NOLOAD` 仅复用当前调用方可见且已映射的库。磁盘上存在同名文件不会触发新映射或构造函数。成功的 `RTLD_NOLOAD` 与普通打开一样获得一次客体引用。
 
 普通符号和线程局部存储（TLS）重定位使用 ELF 版本表。未指定版本的查找跳过非默认定义，显式 `dlvsym` 未实现。间接函数（IFUNC）的 `R_AARCH64_ABS64` 延迟回写保留重定位加数。映射、依赖查找或重定位失败时撤销本次增加的模块、待执行队列、映射和 TLS 布局，保留已加载依赖。进入客体代码后的外部副作用不在回滚范围内。
 
 配置 `RuntimeConfig.linker_config` 时，`$SDK_VER` 默认使用编译目标 API。所选段启用 `enable.target.sdk.version = true` 后，通过客体文件系统读取可执行文件同目录的 `.version`。文件缺失时沿用默认值，内容须为正整数，读取上限为一页。其他读取错误和非法值中止初始化。`$VNDK_VER` 与 `$VNDK_APEX_VER` 取自 `ro.vndk.version`，例如版本 34 对应 `-34` 与 `v34`，缺失、空值和 `current` 对应空后缀。参见 [04d_dlopen](../code/tests/integration/04d_dlopen.cpp)。
+
+### 动态库的引用和卸载
+
+客体每次成功调用 `dlopen` 或 `android_dlopen_ext` 都应配对一次 `dlclose`。`dlopen(NULL)` 单独计数。无效句柄、已没有客体引用的句柄或不支持的卸载请求返回 `-1`，错误可用 `dlerror()` 读取一次。成功关闭返回 `0`。同一模块有多个打开引用时，关闭其中一个不会执行析构。
+
+[加载器](../code/src/runtime/loader/module_loader.cpp) 从仍打开或固定驻留的模块出发，沿 `DT_NEEDED` 和实际重定位关系保留可达模块。重定位绑定的符号提供方不因此进入 `dlsym(handle, ...)` 的查找范围。宿主 `loadLibrary` 的根模块、虚拟模块、`libc.so`、`libdl.so` 和带有 `DF_1_NODELETE` 或已成功使用 `RTLD_NODELETE` 打开的模块保持驻留。全局符号查找沿用框架现有的命名空间规则。
+
+最后一次关闭使模块失去全部引用时，[运行实例](../code/src/runtime/instance/runtime_instance.cpp) 在映射仍有效时先处理使用方，再处理依赖。每个模块逆序调用 `DT_FINI_ARRAY` 的有效项，然后调用 `DT_FINI`。之后清除控制流完整性检查（CFI）表项，回收段映射和单独分配的程序头表，移除句柄。预留地址恢复为 `PROT_NONE`。卸载后的 `RTLD_NOLOAD` 查找失败，普通打开重新装载并运行构造函数。
+
+调用方应在关闭前结束对库内代码和数据的访问，注销信号处理函数等回调。框架不扫描其他线程的返回地址或所有客体函数指针。以下边界适用于本实现。
+
+- 如果待卸载模块含有 `PT_TLS` 或本地 Java 环境仍登记了该地址范围的 JNI 方法，关闭请求失败并保留原引用。动态线程向量和线程局部析构函数的回收尚未实现。
+- 在客体加载、符号解析或 `dl_iterate_phdr` 回调中允许仅减少引用的关闭，拒绝触发卸载的请求。析构期间拒绝嵌套打开和关闭。
+- 析构开始后若客体执行失败、出现新的悬空 JNI 绑定风险或解除映射失败，实例进入故障状态。不会重试已执行的析构。这里的卸载仅覆盖客体显式关闭，不包含进程退出时遍历全部析构函数或由虚拟机调用 `JNI_OnUnload`。
+
+使用 `ctest --test-dir build -R '^(04d_dlopen|aosp15_loader|elf_image_test|jni_world_test)$' --output-on-failure` 检查[动态库生命周期](../code/tests/integration/04d_dlopen.cpp)、ELF 元数据和本地 JNI 地址范围。
 
 ## Android 15 应用堆上限
 

@@ -416,11 +416,42 @@ Result<ElfImage> ElfImage::parseMetadata(std::span<const uint8_t> bytes, std::st
 			case DT_INIT_ARRAYSZ:
 				image.init_array_size_ = entry.d_un.d_val;
 				break;
+			case DT_FLAGS_1:
+				image.nodelete_ = (entry.d_un.d_val & DF_1_NODELETE) != 0;
+				break;
+			case DT_FINI:
+				image.fini_function_ = entry.d_un.d_ptr;
+				break;
+			case DT_FINI_ARRAY:
+				image.fini_array_ = entry.d_un.d_ptr;
+				break;
+			case DT_FINI_ARRAYSZ:
+				image.fini_array_size_ = entry.d_un.d_val;
+				break;
 			default:
 				break;
 			}
 		}
 	}
+
+	// Array slots are read after relocation. Check their mapped extent here,
+	// without treating the file's unrelocated bytes as callable addresses.
+	const auto inLoad = [&](uint64_t address, uint64_t size, uint32_t permission) {
+		return std::ranges::any_of(image.segments_, [&](const ElfSegment &segment) {
+			if (!(segment.flags & permission) || address < segment.vaddr) return false;
+			const auto offset = address - segment.vaddr;
+			return offset < segment.memsz && size <= segment.memsz - offset;
+		});
+	};
+	if (image.fini_function_ && (*image.fini_function_ % sizeof(uint32_t) ||
+		!inLoad(*image.fini_function_, sizeof(uint32_t), PF_X)))
+		return badImage(image.source_ + ": invalid DT_FINI instruction address");
+	if (image.fini_array_.has_value() != image.fini_array_size_.has_value())
+		return badImage(image.source_ + ": DT_FINI_ARRAY and DT_FINI_ARRAYSZ must appear together");
+	if (image.finiArraySize() && (*image.fini_array_ % alignof(Elf64_Addr) ||
+		image.finiArraySize() % sizeof(Elf64_Addr) ||
+		!inLoad(*image.fini_array_, image.finiArraySize(), PF_R)))
+		return badImage(image.source_ + ": invalid DT_FINI_ARRAY range");
 
 	if (!jmprel_is_rela)
 	{
