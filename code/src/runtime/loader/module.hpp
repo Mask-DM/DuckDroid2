@@ -10,6 +10,7 @@
 
 #include "common/id/ids.hpp"
 #include "runtime/loader/elf/elf_image.hpp"
+#include "runtime/vfs/runtime_vfs.hpp"
 
 namespace duckemu::runtime::loader
 {
@@ -26,6 +27,7 @@ struct Module
 {
 	uint64_t handle = 0;
 	std::string path;
+	vfs::LibraryFile backing;
 	std::string directory; // of `path`, used to resolve this module's DT_NEEDED
 	// Canonical guest identity established at load time; empty when the host
 	// input has no verified path in the mounted guest file systems.

@@ -71,9 +71,10 @@ bool inflateAsset(File &input, uint64_t offset, uint32_t compressed, std::vector
 
 // Staging already selected the central-directory entry. Recheck the local
 // header against the record and read only this member, never the whole APK.
-Result<LibraryInput> readApkLibrary(const std::shared_ptr<HostFile> &input, const FileStat &info,
-	std::string_view path, const ApkLibraries::Entry &entry)
+Result<LibraryInput> readApkLibrary(const LibraryFile &library, std::string_view path)
 {
+	const auto &input = library.file;
+	const auto &entry = *library.member;
 	auto invalid = [&](std::string_view reason) {
 		return Error{ ErrorCode::InvalidArgument, "invalid embedded ARM64 library " +
 			std::string(path) + ": " + std::string(reason) };
@@ -105,7 +106,7 @@ Result<LibraryInput> readApkLibrary(const std::shared_ptr<HostFile> &input, cons
 		return invalid("local header size or CRC mismatch");
 	}
 	const auto offset = uint64_t{ entry.header_offset } + header.size() + word(26) + word(28);
-	if ((!entry.asset && offset % kGuestPageSize) || offset + compressed > info.size)
+	if ((!entry.asset && offset % kGuestPageSize) || offset + compressed > library.size)
 	{
 		return invalid("unaligned or out-of-range payload");
 	}
@@ -128,7 +129,7 @@ Result<LibraryInput> readApkLibrary(const std::shared_ptr<HostFile> &input, cons
 	{
 		// The linker identifies the member, while /proc maps the containing APK.
 		result.mapping = { std::make_shared<MappedFile>(std::string(input->path()),
-			info.device, info.inode, input, offset + entry.size), offset };
+			library.device, library.inode, input, offset + entry.size), offset };
 	}
 	return result;
 }
@@ -162,13 +163,13 @@ void RuntimeVfs::addSearchPath(std::string path)
 	search_paths_.push_back(std::move(path));
 }
 
-Result<LibraryInput> RuntimeVfs::readFile(const std::string &path, std::string_view guest_path) const
+Result<LibraryFile> RuntimeVfs::openLibrary(const std::string &path, std::string_view guest_path) const
 {
-	const ApkLibraries::Entry *entry = nullptr;
+	std::shared_ptr<const ApkLibraries::Entry> entry;
 	if (apk_)
 	{
 		auto found = apk_->entries.find(path);
-		if (found != apk_->entries.end()) entry = &found->second;
+		if (found != apk_->entries.end()) entry = { apk_, &found->second };
 	}
 	const auto &source = entry ? apk_->host_apk : path;
 	const auto name = entry ? std::string_view(path).substr(0, path.rfind("!/")) : guest_path;
@@ -183,16 +184,26 @@ Result<LibraryInput> RuntimeVfs::readFile(const std::string &path, std::string_v
 	std::shared_ptr<HostFile> input = std::move(opened).value();
 	auto info = input->stat();
 	if (!info.ok()) return info.error();
-	if (entry) return readApkLibrary(input, info.value(), path, *entry);
+	return LibraryFile{ std::move(input), info.value().device, info.value().inode, info.value().size,
+		std::move(entry) };
+}
 
+bool LibraryFile::sameObject(const LibraryFile &other) const
+{
+	return device == other.device && inode == other.inode && member == other.member;
+}
+
+Result<LibraryInput> LibraryFile::read(const std::string &path) const
+{
+	if (member) return readApkLibrary(*this, path);
 	LibraryInput result;
-	result.bytes.resize(info.value().size);
-	if (!readExact(*input, 0, result.bytes.data(), result.bytes.size()))
+	result.bytes.resize(size);
+	if (!readExact(*file, 0, result.bytes.data(), result.bytes.size()))
 		return Error{ ErrorCode::Internal, "cannot read " + path };
-	if (!guest_path.empty())
+	if (!file->path().empty())
 	{
-		result.mapping.source = std::make_shared<MappedFile>(std::string(guest_path),
-			info.value().device, info.value().inode, std::move(input), info.value().size);
+		result.mapping.source = std::make_shared<MappedFile>(std::string(file->path()),
+			device, inode, file, size);
 	}
 	return result;
 }

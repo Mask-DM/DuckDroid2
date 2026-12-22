@@ -46,7 +46,9 @@ void ModuleRegistry::reindex()
 	by_handle_.clear();
 	for (size_t i = 0; i < modules_.size(); ++i)
 	{
-		by_soname_[modules_[i]->soname] = i;
+		// An explicit path may load another object with the same SONAME.
+		// Bare-name lookup still selects the first module in load order.
+		by_soname_.try_emplace(modules_[i]->soname, i);
 		by_handle_[modules_[i]->handle] = i;
 	}
 }
@@ -63,16 +65,17 @@ Module *ModuleRegistry::findByHandle(uint64_t handle) const
 	return it == by_handle_.end() ? nullptr : modules_[it->second].get();
 }
 
-Module *ModuleRegistry::findByPath(std::string_view path) const
+const Module *ModuleRegistry::findHostPreload(std::string_view path, std::string_view soname) const
 {
+	const Module *first = nullptr;
 	for (const auto &module : modules_)
 	{
-		if (!module->is_virtual && module->path == path)
-		{
-			return module.get();
-		}
+		if (module->is_virtual || !module->linker_namespace.empty() || module->backing.member) continue;
+		// A replacement at a registered path always gets a fresh image.
+		if (module->path == path) return nullptr;
+		if (!first && module->soname == soname) first = module.get();
 	}
-	return nullptr;
+	return first;
 }
 
 Module *ModuleRegistry::findContaining(uint64_t address) const

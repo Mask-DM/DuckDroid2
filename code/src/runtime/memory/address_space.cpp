@@ -681,9 +681,21 @@ RuntimeMemory::mapFixed(GuestVA address, uint64_t size, uint32_t perms, std::str
 		// Installing original bytes does not dirty private pages. Only the
 		// linker's partial-page zero fill detaches a page before relocation.
 		std::memcpy(region.hostPtr(), file_image.data(), file_image.size());
-		if (file_image.size() < size && (perms & PermWrite))
+		if (file_image.size() < size && region.host->private_pages)
 		{
-			if (auto *mark = region.privateMarker(base + file_image.size())) *mark = 1;
+			const auto &slice = region.mapped_file;
+			if (perms & PermWrite)
+			{
+				*region.privateMarker(base + file_image.size()) = 1;
+			}
+			else if (const auto *padding = filePadding(*slice.source, slice.offset, size);
+				padding && slice.source->file_size - slice.offset == file_image.size())
+			{
+				// The parsed ELF stops at EOF. A clean mapping also sees the
+				// live shared tail, but never a detached linker's zero fill.
+				std::memcpy(region.hostPtr() + file_image.size(), padding,
+					pageUp(file_image.size()) - file_image.size());
+			}
 		}
 	}
 

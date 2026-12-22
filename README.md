@@ -151,6 +151,8 @@ MCP 系统调用摘要中的 `scope=mcp_instance_only` 表示只统计当前服�
 
 最后一次加载失败发生在命名空间查找时，查看 `monitor.dlopen.last_failed_lookup`。按 `scope_worker_seq` 找到 `dlopen_scope`，看该次查找如何选择命名空间。沿同一请求检查 `dlopen_owner` 的候选归属和 `dlopen_link` 的直接链接。三种记录的 `value` 都是映像内的匿名编号。不可见候选可能随后在其他允许查找的空间中命中，编号也不能跨运行实例比较。
 
+客体用显式路径调用 `dlopen` 时，指向同一文件的硬链接和改名后的路径可以复用原模块。原路径换成不同文件后，`RTLD_NOLOAD` 不会误取旧句柄。详见[运行时契约](docs/runtime-contract.md)。
+
 客体只传文件名调用 `dlopen` 时，框架保留原有的 ELF 库名（`DT_SONAME`）匹配和文件搜索顺序。正常查找未命中，且当前命名空间内只有一个可见的已加载模块使用该文件名时，框架复用原句柄。可在同一请求中核对 `registered_file / reused` 和 `dlopen / ok`。显式路径、强制加载和 `DT_NEEDED` 依赖解析均不采用这条补充规则。详见[文件名复用条件](code/tools/art/README.md#reopening-a-mapped-filename)。
 
 目标 SO 的自然执行须核对运行路径、文件哈希和库内指令执行证据。原包持续运行还须确认 `Application.attach` 和 `onCreate()` 完成，并验证同一运行实例的后续响应。具体标准见[分层验收](docs/runtime-contract.md#初始化分层验收)。性能比较以相同执行结果为前提。

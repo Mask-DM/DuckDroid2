@@ -30,7 +30,8 @@ class ModuleRegistry
 
 	[[nodiscard]] Module *findBySoname(std::string_view soname) const;
 	[[nodiscard]] Module *findByHandle(uint64_t handle) const;
-	[[nodiscard]] Module *findByPath(std::string_view path) const;
+	// Called only after the open file identity missed.
+	[[nodiscard]] const Module *findHostPreload(std::string_view path, std::string_view soname) const;
 	[[nodiscard]] Module *findContaining(uint64_t address) const;
 
 	// Modules in load order (dependencies before dependants).

@@ -1856,6 +1856,15 @@ passes the original guest stack's `argc`, `argv` and `envp` to both
 `DT_INIT` and `DT_INIT_ARRAY`, including libraries opened after startup.
 Library-only mode has no executable stack and passes zeroes.
 
+With Android linker namespaces configured, an explicit guest path goes
+through overlay and namespace checks. Without that configuration, paths
+use host resolution. Both modes compare the open file's device and inode. Renaming a
+library or reaching it through a hard link keeps the handle. Replacing it
+with a different file at the same path leaves the old handle valid and
+requires a separate load. For an APK, reuse also requires the same indexed
+member. A path lookup with `RTLD_NOLOAD` checks identity without parsing
+a new ELF or running constructors.
+
 DuckDroid2 supports a bare `dlopen` request for the filename of an
 already loaded library, even if its ELF `DT_SONAME` differs. For example,
 after loading `/app/lib/feature_arm64.so` with SONAME `libfeature.so`,

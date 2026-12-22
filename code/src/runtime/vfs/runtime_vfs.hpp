@@ -44,6 +44,24 @@ struct LibraryInput
 	MappedFileSlice mapping;
 };
 
+class HostFile;
+
+// Keep the descriptor alive even for inputs that have no guest VMA. An
+// unlinked inode cannot be recycled while a loaded object still refers to it.
+struct LibraryFile
+{
+	std::shared_ptr<HostFile> file;
+	uint64_t device = 0;
+	uint64_t inode = 0;
+	uint64_t size = 0;
+	// Alias the exact entry in the immutable installation index. Two names
+	// claiming the same ZIP offset must each pass local header validation.
+	std::shared_ptr<const ApkLibraries::Entry> member;
+
+	[[nodiscard]] bool sameObject(const LibraryFile &other) const;
+	[[nodiscard]] Result<LibraryInput> read(const std::string &path) const;
+};
+
 // Host search paths used by the loader outside Android linker namespaces.
 class RuntimeVfs
 {
@@ -62,8 +80,8 @@ class RuntimeVfs
 		return apk_ && apk_->entries.contains(path);
 	}
 
-	// Reads a file at an absolute or relative path.
-	[[nodiscard]] Result<LibraryInput> readFile(const std::string &path, std::string_view guest_path) const;
+	// Identify the file before deciding whether its bytes are needed.
+	[[nodiscard]] Result<LibraryFile> openLibrary(const std::string &path, std::string_view guest_path) const;
 
 	// Resolves a DT_NEEDED name: the requesting module's directory first, then
 	// configured paths, then the guest's public ARM64 system libraries or

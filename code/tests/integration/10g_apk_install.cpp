@@ -40,9 +40,14 @@ void checkEmbeddedMaps(RuntimeConfig &config, const std::filesystem::path &root,
 	const auto &libraries = install.at("native_libraries");
 	CHECK_EQ(libraries.size(), offsets.size());
 	if (libraries.size() != offsets.size()) return;
-	config.apk_libraries = vfs::embeddedLibraries(install, root / "code", apk);
-	CHECK(config.apk_libraries != nullptr);
-	if (!config.apk_libraries) return;
+	auto index = vfs::embeddedLibraries(install, root / "code", apk);
+	CHECK(index != nullptr);
+	if (!index) return;
+	// A mismatched index must still undergo the ZIP member name check
+	// when the declared local header already belongs to a loaded library.
+	const auto wrong = index->directory + "/libwrong.so";
+	index->entries.emplace(wrong, index->entries.begin()->second);
+	config.apk_libraries = index;
 	auto created = RuntimeInstance::create(config);
 	CHECK_RESULT(created);
 	if (!created.ok()) return;
@@ -52,15 +57,24 @@ void checkEmbeddedMaps(RuntimeConfig &config, const std::filesystem::path &root,
 	std::array<uint64_t, 2> bases{};
 	for (size_t i = 0; i < bases.size(); ++i)
 	{
-		const auto loaded = instance.loadLibrary(libraries.at(i).at("guest_path").get<std::string>());
+		const auto path = libraries.at(i).at("guest_path").get<std::string>();
+		const auto loaded = instance.loadLibrary(path);
 		CHECK_RESULT(loaded);
 		if (!loaded.ok()) return;
+		const auto reopened = instance.loadLibrary(path);
+		CHECK_RESULT(reopened);
+		if (reopened.ok()) CHECK_EQ(reopened.value(), loaded.value());
 		if (i == 0 && !probe.lookupRaw(loaded.value())) return;
 		const auto range = instance.moduleRange(loaded.value());
 		CHECK_RESULT(range);
 		if (!range.ok()) return;
 		bases[i] = range.value().base.value();
 	}
+
+	CHECK(bases[0] != bases[1]);
+	const auto mismatch = instance.loadLibrary(wrong);
+	CHECK(!mismatch.ok() && mismatch.error().code == ErrorCode::InvalidArgument &&
+		mismatch.error().message.find("member name mismatch") != std::string::npos);
 
 	// The first APK member supplies the ARM64 syscall trampoline used to read its own maps.
 	const auto maps = test::readModuleMaps(probe);
@@ -105,6 +119,24 @@ void checkEmbeddedMaps(RuntimeConfig &config, const std::filesystem::path &root,
 	}
 	CHECK(checked_tail);
 	CHECK_EQ(probe.raw(kSysClose, archive), 0);
+
+	// The APK was loaded first. Its SONAME must neither capture a host
+	// preload nor mask an ordinary file for a subsequent host preload.
+	const std::filesystem::path source = DUCKEMU_SO_DIR "/libdev.so";
+	const auto copy = root / "preload.so";
+	std::filesystem::copy_file(source, copy);
+	const auto plain = instance.loadLibrary(source.string());
+	const auto again = instance.loadLibrary(copy.string());
+	CHECK_RESULT(plain);
+	CHECK_RESULT(again);
+	if (plain.ok() && again.ok())
+	{
+		const auto range = instance.moduleRange(plain.value());
+		CHECK_RESULT(range);
+		if (range.ok()) CHECK(range.value().base.value() != bases[1]);
+		CHECK_EQ(again.value(), plain.value());
+	}
+	std::filesystem::remove(copy);
 }
 
 void checkInstallPaths(vfs::VirtualFileSystem &files, const std::string &data, const std::string &apk)

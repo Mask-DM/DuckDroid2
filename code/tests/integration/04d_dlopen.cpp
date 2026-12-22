@@ -995,6 +995,92 @@ void checkDefaultLibraryPath(const std::filesystem::path &root, bool empty, bool
 	CHECK(observed == initial);
 }
 
+void checkDlopenFileIdentity(const std::filesystem::path &root, RuntimeConfig config)
+{
+	config.filesystem_write_root = (root / "sandbox").string();
+	auto created = RuntimeInstance::create(config);
+	CHECK_RESULT(created);
+	if (!created.ok()) return;
+	auto &instance = *created.value();
+	test::VfsProbe probe(instance);
+	if (!probe.initialize() || !test::prepareRawSyscalls(probe, soPath("libvfsraw.so"))) return;
+	const auto libdl = instance.loadLibrary((root / "system/lib64/libdl.so").string());
+	CHECK_RESULT(libdl);
+	if (!libdl.ok()) return;
+	const auto open = instance.lookupSymbol(libdl.value(), "dlopen");
+	const auto error = instance.lookupSymbol(libdl.value(), "dlerror");
+	CHECK_RESULT(open);
+	CHECK_RESULT(error);
+	if (!open.ok() || !error.ok()) return;
+	constexpr uint64_t now = 2, no_load = now | 4; // Android LP64 RTLD_NOW | RTLD_NOLOAD
+	const auto load = [&](const char *path, uint64_t flags) {
+		return test::callGuest(instance, open.value(), { probe.writePath(path), flags });
+	};
+
+	constexpr auto name = "/data/app/package/lib/slot.so";
+	constexpr auto moved = "/data/app/package/lib/renamed.so";
+	constexpr auto alias = "/data/app/package/lib/alias.so";
+	const auto relative = std::filesystem::path(name).relative_path();
+	const auto library = root / "sandbox" / relative;
+	std::filesystem::create_directories(library.parent_path());
+	std::filesystem::copy_file(soPath("libb.so"), root / relative);
+	std::filesystem::copy_file(soPath("libplug.so"), library);
+	const auto original = load(name, now);
+	CHECK(original != 0);
+	if (!original) return;
+	const auto set = instance.lookupSymbol(original, "plugin_set_value");
+	CHECK_RESULT(set);
+	if (!set.ok()) return;
+	CHECK_EQ(test::callGuest(instance, set.value(), { 73 }), 73u);
+	std::filesystem::create_hard_link(library, library.parent_path() / "alias.so");
+	CHECK_EQ(load(alias, no_load), original);
+	CHECK_EQ(probe.raw(svc::kSysUnlinkat, test::kAtFdcwd, probe.writePath(alias), 0), 0);
+	CHECK_EQ(probe.raw(svc::kSysRenameat, test::kAtFdcwd, probe.writePath(name),
+		test::kAtFdcwd, probe.writePath2(moved)), 0);
+	CHECK_EQ(load(moved, no_load), original);
+	CHECK_EQ(load(moved, now), original);
+
+	// The whiteout must hide the lower libb.so from both stat and the linker.
+	const auto hidden = instance.vfs().stat(test::kAtFdcwd, name);
+	CHECK(!hidden.ok() && hidden.error().code == ErrorCode::NotFound);
+	CHECK(!instance.vfs().guestPathForHostExecutable((root / relative).string()));
+	CHECK_EQ(load(name, now), 0u);
+	CHECK(call(instance, error.value()) != 0);
+
+	// Identical bytes and DT_SONAME, but a different inode at the original path.
+	std::filesystem::copy_file(soPath("libplug.so"), library);
+	const auto old_file = instance.vfs().stat(test::kAtFdcwd, moved);
+	const auto new_file = instance.vfs().stat(test::kAtFdcwd, name);
+	CHECK_RESULT(old_file);
+	CHECK_RESULT(new_file);
+	if (!old_file.ok() || !new_file.ok()) return;
+	CHECK_EQ(old_file.value().device, new_file.value().device);
+	CHECK(old_file.value().inode != new_file.value().inode);
+	CHECK_EQ(load(name, no_load), 0u);
+	CHECK(call(instance, error.value()) != 0);
+	const auto replacement = load(name, now);
+	CHECK(replacement != 0 && replacement != original);
+	if (!replacement) return;
+	CHECK_EQ(load(name, no_load), replacement);
+	CHECK_EQ(load(name, now), replacement);
+	CHECK_EQ(load(moved, no_load), original);
+	// A bare SONAME still selects the first visible module.
+	CHECK_EQ(load("libplug.so", no_load), original);
+	CHECK_EQ(load("libplug.so", now), original);
+	CHECK_EQ(probe.raw(svc::kSysUnlinkat, test::kAtFdcwd, probe.writePath(moved), 0), 0);
+
+	// Both handles remain callable, each with its own constructor and data.
+	for (const auto &[handle, expected] : { std::pair{ original, 73u }, std::pair{ replacement, 42u } })
+	{
+		const auto value = instance.lookupSymbol(handle, "plugin_value");
+		const auto count = instance.lookupSymbol(handle, "plugin_constructor_count");
+		CHECK_RESULT(value);
+		CHECK_RESULT(count);
+		if (value.ok()) CHECK_EQ(call(instance, value.value()), expected);
+		if (count.ok()) CHECK_EQ(call(instance, count.value()), 1u);
+	}
+}
+
 void checkNamespaceConfig(const std::filesystem::path &root)
 {
 	const auto config_file = root / "ld.config.txt";
@@ -1024,12 +1110,14 @@ namespace.hidden.search.paths = /shared/lib64
 		CHECK(output.good());
 	}
 	RuntimeConfig config;
-	config.monitor = observer::RunMonitor::create(root.string());
-	CHECK(config.monitor != nullptr);
-	if (!config.monitor) return;
 	config.device.executable_path = "/system/bin/namespace-test";
 	config.linker_config = config_file.string();
 	config.filesystem_roots = { root.string() };
+	checkDlopenFileIdentity(root, config);
+
+	config.monitor = observer::RunMonitor::create(root.string());
+	CHECK(config.monitor != nullptr);
+	if (!config.monitor) return;
 
 	auto created = RuntimeInstance::create(config);
 	CHECK_RESULT(created);
@@ -1114,8 +1202,32 @@ void checkLibraryDiscard(const std::filesystem::path &root)
 	if (!probe.initialize() || !test::prepareRawSyscalls(probe, soPath("libvfsraw.so"))) return;
 	// The last writable LOAD in libdev starts in the middle of a page. Its
 	// partial file page and full anonymous page have different discard rules.
+	constexpr auto name = "/system/lib64/libdev.so";
 	const auto library = root / "sandbox/system/lib64/libdev.so";
 	std::filesystem::copy_file(soPath("libdev.so"), library);
+	std::array<uint8_t, kGuestPageSize> original{}, bytes{};
+	std::ifstream input(library, std::ios::binary);
+	input.read(reinterpret_cast<char *>(original.data()), original.size());
+	const auto eof = static_cast<size_t>(input.gcount());
+	CHECK(eof > 0 && eof < original.size() - 1 && input.eof());
+	if (!eof || eof >= original.size() - 1) return;
+
+	// Only a live shared mapping holds these bytes. The file itself ends at eof.
+	constexpr uint64_t shared = 1, sync = 4;
+	const auto fd = probe.raw(svc::kSysOpenat, test::kAtFdcwd, probe.writePath(name), test::kO_RdWr);
+	CHECK(fd >= 0);
+	if (fd < 0) return;
+	const auto writer = probe.raw(svc::kSysMmap, 0, kGuestPageSize, PermReadWrite, shared, fd, 0);
+	CHECK(writer > 0);
+	if (writer <= 0) return;
+	auto live = original;
+	live[eof] = 0x5a;
+	live.back() = 0x37;
+	CHECK_RESULT(instance.writeMemory(GuestVA{ static_cast<uint64_t>(writer) + eof },
+		live.data() + eof, live.size() - eof));
+	CHECK_EQ(probe.raw(svc::kSysPread64, fd, probe.data, 1, eof), 0);
+	CHECK_EQ(probe.raw(svc::kSysClose, fd), 0);
+
 	const auto module = instance.loadLibrary(library.string());
 	CHECK_RESULT(module);
 	if (!module.ok()) return;
@@ -1124,14 +1236,23 @@ void checkLibraryDiscard(const std::filesystem::path &root)
 	if (!range.ok()) return;
 	const auto base = range.value().base.value();
 	const auto tail = base + range.value().span - 2 * kGuestPageSize;
-	std::array<uint8_t, kGuestPageSize> original{}, bytes{};
-	std::ifstream input(library, std::ios::binary);
-	input.read(reinterpret_cast<char *>(original.data()), original.size());
-	CHECK(input.gcount() > 0 && input.eof());
+	CHECK_RESULT(instance.readMemory(GuestVA{ base }, bytes.data(), bytes.size()));
+	CHECK(bytes == live);
 	CHECK_RESULT(instance.readMemory(GuestVA{ tail }, bytes.data(), bytes.size()));
-	CHECK(bytes != original);
+	CHECK(bytes != original && bytes[eof] == 0 && bytes.back() == 0);
+	CHECK_EQ(probe.raw(svc::kSysMadvise, tail, kGuestPageSize, 4), 0);
+	CHECK_RESULT(instance.readMemory(GuestVA{ tail }, bytes.data(), bytes.size()));
+	CHECK(bytes == live);
+	CHECK_EQ(probe.raw(svc::kSysMsync, writer, kGuestPageSize, sync), 0);
+	CHECK_EQ(probe.raw(svc::kSysMunmap, writer, kGuestPageSize), 0);
+	CHECK_EQ(std::filesystem::file_size(library), eof);
+	for (const auto page : { base, tail })
+	{
+		CHECK_RESULT(instance.readMemory(GuestVA{ page }, bytes.data(), bytes.size()));
+		CHECK(bytes == original);
+	}
+
 	const auto mapped = [&] { return test::mappingAt(test::readModuleMaps(probe), base); };
-	constexpr auto name = "/system/lib64/libdev.so";
 	constexpr auto moved = "/system/lib64/moved.so";
 	const auto first = mapped();
 	CHECK(first.path == name && first.inode);
@@ -1557,7 +1678,22 @@ void checkMappedFilename(const std::filesystem::path &root, bool namespaced)
 	force.force_load = true;
 	CHECK(!modules.loadByName("libb.so", nullptr, force).ok());
 	CHECK(!modules.loadByName("/absent/libb.so", nullptr).ok());
-	if (!namespaced) return;
+	if (!namespaced)
+	{
+		// Guest paths stay distinct even without an Android namespace configuration.
+		const auto copy = root / "second/libb.so";
+		fs::copy_file(mapped, copy);
+		CHECK(!modules.loadByName(copy.string(), nullptr, probe).ok());
+		const auto other = modules.loadByName(copy.string(), nullptr);
+		CHECK_RESULT(other);
+		if (!other.ok()) return;
+		CHECK(other.value() != loaded.value());
+		expect_handle(copy.string(), other.value(), probe);
+		expect_handle("libplug.so", loaded.value());
+		fs::remove(copy);
+		CHECK(!modules.loadByName(copy.string(), nullptr, probe).ok());
+		return;
+	}
 
 	// SONAME links do not re-export a second namespace's links.
 	loader::DlOpenOptions indirect;
@@ -1627,6 +1763,15 @@ void checkMappedFilename(const std::filesystem::path &root, bool namespaced)
 			inherited_file = true;
 	}
 	CHECK(log.eof() && inherited_file);
+
+	// Inheritance is a snapshot of modules, not of path spellings.
+	const auto inherited_count = modules.registry().size();
+	const auto old = root / "first/renamed.so";
+	fs::rename(mapped, old);
+	expect_handle("/first/renamed.so", loaded.value(), shared);
+	fs::copy_file(old, mapped);
+	CHECK(!modules.loadByName("/first/libb.so", nullptr, shared).ok());
+	CHECK_EQ(modules.registry().size(), inherited_count);
 
 	const auto dependent = modules.load(soPath("libdlcaller.so"));
 	CHECK(!dependent.ok());

@@ -896,31 +896,18 @@ Result<std::string> VirtualFileSystem::resolveHostExecutable(std::string_view pa
 	{
 		return Error{ ErrorCode::Unsupported, "executable is not in a host file system" };
 	}
-	auto host_file = [canonical_guest_path](std::string host_path, const std::string &root) {
-		if (canonical_guest_path != nullptr)
-		{
-			const auto relative = std::filesystem::path(host_path).lexically_relative(root);
-			*canonical_guest_path = (std::filesystem::path("/") / relative).string();
-		}
-		return host_path;
-	};
-	if (sandbox_)
+	auto entry = overlay_->resolveRead(mount.value().relative);
+	if (!entry.ok()) return entry.error();
+	if (entry.value().directory) return Error{ ErrorCode::NotFound, resolved.value() };
+	if (canonical_guest_path)
 	{
-		auto entry = sandbox_->resolveExisting(mount.value().relative);
-		if (entry.ok() && !entry.value().directory)
-		{
-			return host_file(std::move(entry).value().path, sandbox_->canonicalRootPath());
-		}
+		const auto &hit = entry.value();
+		const auto &root = hit.upper ? sandbox_->canonicalRootPath() :
+			static_cast<const HostRoFs *>(hit.backend)->canonicalRootPath();
+		const auto relative = std::filesystem::path(hit.path).lexically_relative(root);
+		*canonical_guest_path = (std::filesystem::path("/") / relative).string();
 	}
-	for (const auto &root : host_roots_)
-	{
-		auto entry = root->resolve(mount.value().relative);
-		if (entry.ok() && !entry.value().directory)
-		{
-			return host_file(std::move(entry).value().path, root->canonicalRootPath());
-		}
-	}
-	return Error{ ErrorCode::NotFound, resolved.value() };
+	return std::move(entry).value().path;
 }
 
 std::optional<std::string> VirtualFileSystem::guestPathForHostExecutable(std::string_view path) const

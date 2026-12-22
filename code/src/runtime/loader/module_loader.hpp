@@ -167,13 +167,15 @@ class ModuleLoader
 		LookupKind kind;
 	};
 	[[nodiscard]] NamespaceSelection namespaceForCaller(const Module *caller) const;
-	[[nodiscard]] Result<uint64_t> loadCanonical(const std::string &path, std::string_view namespace_name,
-		const DlOpenOptions &options = {}, observer::LoadTrace *trace = nullptr);
+	enum class PathOrigin { Guest, HostPreload };
+	[[nodiscard]] std::string canonicalPath(const std::string &path) const;
 	[[nodiscard]] Result<uint64_t> loadResolvedPath(const std::string &path, std::string_view namespace_name,
-		const DlOpenOptions &options, std::string guest_path, observer::LoadTrace *trace);
+		const DlOpenOptions &options, std::string guest_path, observer::LoadTrace *trace,
+		PathOrigin origin = PathOrigin::Guest);
 	[[nodiscard]] Result<uint64_t> loadInNamespace(std::string_view name, NamespaceSelection selection,
 		const DlOpenOptions &options, observer::LoadTrace *trace);
-	[[nodiscard]] Result<Module *> loadImage(const std::string &path, ElfImage image, const MappedFileSlice &mapping,
+	[[nodiscard]] Result<Module *> loadImage(const std::string &path, ElfImage image,
+		vfs::LibraryFile file, const MappedFileSlice &mapping,
 		std::string_view namespace_name, const DlOpenOptions &options, std::string guest_path,
 		observer::LoadTrace *trace);
 	[[nodiscard]] Result<Module *> loadVirtual(std::string_view soname);

@@ -327,7 +327,8 @@ Result<void> ModuleLoader::linkNamespaces(uint64_t from, uint64_t to, std::strin
 
 Result<uint64_t> ModuleLoader::load(std::string_view path)
 {
-	return loadCanonical(std::string(path), guest_path_resolver_ ? "default" : "");
+	return loadResolvedPath(canonicalPath(std::string(path)), guest_path_resolver_ ? "default" : "",
+		{}, {}, nullptr, PathOrigin::HostPreload);
 }
 
 Result<uint64_t> ModuleLoader::loadByName(std::string_view name, const Module *caller,
@@ -353,7 +354,7 @@ Result<uint64_t> ModuleLoader::loadByName(std::string_view name, const Module *c
 	}
 	if (name.find('/') != std::string_view::npos)
 	{
-		return loadCanonical(std::string(name), {}, options, trace);
+		return loadResolvedPath(canonicalPath(std::string(name)), {}, options, {}, trace);
 	}
 	if (Module *existing = registry_.findBySoname(name); existing && !options.force_load)
 	{
@@ -371,7 +372,7 @@ Result<uint64_t> ModuleLoader::loadByName(std::string_view name, const Module *c
 		}
 		return resolved.error();
 	}
-	return loadCanonical(resolved.value(), {}, options, trace);
+	return loadResolvedPath(canonicalPath(resolved.value()), {}, options, {}, trace);
 }
 
 Result<uint64_t> ModuleLoader::loadInNamespace(std::string_view name, NamespaceSelection selection,
@@ -484,18 +485,6 @@ Result<uint64_t> ModuleLoader::loadInNamespace(std::string_view name, NamespaceS
 				}
 			}
 			if (trace) trace->candidate(source, "resolved");
-			if (!options.force_load)
-			{
-				for (const uint64_t handle : policy.inherited_modules)
-				{
-					const Module *module = registry_.findByHandle(handle);
-					if (module && module->path == host_path.value())
-					{
-						if (trace) trace->candidate("inherited", "reused");
-						return module->handle;
-					}
-				}
-			}
 			return loadResolvedPath(host_path.value(), local_name, options, std::move(canonical_guest_path), trace);
 		};
 
@@ -530,47 +519,18 @@ Result<uint64_t> ModuleLoader::loadInNamespace(std::string_view name, NamespaceS
 		std::string(namespace_name) };
 }
 
-Result<uint64_t> ModuleLoader::loadCanonical(const std::string &path, std::string_view namespace_name,
-	const DlOpenOptions &options, observer::LoadTrace *trace)
+std::string ModuleLoader::canonicalPath(const std::string &path) const
 {
-	if (vfs_.isApkLibrary(path))
-	{
-		return loadResolvedPath(path, namespace_name, options, path, trace);
-	}
+	if (vfs_.isApkLibrary(path)) return path;
 	std::error_code error;
-	const std::filesystem::path canonical = std::filesystem::weakly_canonical(std::filesystem::path(path), error);
-	const std::string resolved = error ? path : canonical.string();
-
-	return loadResolvedPath(resolved, namespace_name, options, {}, trace);
+	const auto canonical = std::filesystem::weakly_canonical(path, error);
+	return error ? path : canonical.string();
 }
 
 Result<uint64_t> ModuleLoader::loadResolvedPath(const std::string &path, std::string_view namespace_name,
-	const DlOpenOptions &options, std::string guest_path, observer::LoadTrace *trace)
+	const DlOpenOptions &options, std::string guest_path, observer::LoadTrace *trace, PathOrigin origin)
 {
-	if (!options.force_load)
-	{
-		for (const auto &module : registry_.modules())
-		{
-			if (!module->is_virtual && module->path == path && module->linker_namespace == namespace_name)
-			{
-				if (trace) trace->candidate("path", "reused");
-				return module->handle;
-			}
-		}
-	}
-
-	// Only a matching SONAME or a previously mapped file may satisfy this
-	// request. Do not read, map, or run constructors for a new image.
-	if (options.no_load)
-	{
-		return Error{ ErrorCode::NotFound, "library was not loaded and RTLD_NOLOAD prevented it" };
-	}
-
-	if (initialization_ && initialization_->expired())
-	{
-		return initialization_->timeout();
-	}
-	if (trace) trace->enter(LoadStage::Read);
+	if (initialization_ && initialization_->expired()) return initialization_->timeout();
 	if (guest_path.empty() && vfs_.isApkLibrary(path))
 	{
 		guest_path = path;
@@ -579,7 +539,35 @@ Result<uint64_t> ModuleLoader::loadResolvedPath(const std::string &path, std::st
 	{
 		guest_path = host_path_identity_resolver_(path).value_or(std::string{});
 	}
-	auto input = vfs_.readFile(path, guest_path);
+	// Path spelling cannot distinguish hard links from a replacement at the
+	// same name. Check visibility before reusing an object in this namespace.
+	auto opened = vfs_.openLibrary(path, guest_path);
+	if (!opened.ok())
+	{
+		if (trace && !options.no_load) trace->enter(LoadStage::Read);
+		return opened.error();
+	}
+	if (!options.force_load)
+	{
+		const auto *policy = namespace_name.empty() ? nullptr :
+			&linker_config_.namespaces.at(std::string(namespace_name));
+		for (const auto &module : registry_.modules())
+		{
+			if (module->is_virtual || !module->backing.sameObject(opened.value())) continue;
+			const bool local = module->linker_namespace == namespace_name;
+			if (!local && !(policy && inherited(*policy, module->handle))) continue;
+			if (trace) trace->candidate(local ? "path" : "inherited", "reused");
+			return module->handle;
+		}
+	}
+	// NOLOAD can inspect the open file but must not read or parse a new image.
+	if (options.no_load)
+	{
+		return Error{ ErrorCode::NotFound, "library was not loaded and RTLD_NOLOAD prevented it" };
+	}
+
+	if (trace) trace->enter(LoadStage::Read);
+	auto input = opened.value().read(path);
 	if (!input.ok()) return input.error();
 
 	if (trace) trace->enter(LoadStage::Parse);
@@ -589,11 +577,13 @@ Result<uint64_t> ModuleLoader::loadResolvedPath(const std::string &path, std::st
 		return image.error();
 	}
 
-	if (namespace_name.empty() && !options.force_load)
+	// Preserve SONAME coalescing for host preloads of ordinary files in
+	// different locations. Explicit guest requests and APK members are distinct.
+	if (namespace_name.empty() && origin == PathOrigin::HostPreload && !opened.value().member)
 	{
 		const std::string soname = image.value().soname().empty() ?
 			std::filesystem::path(path).filename().string() : std::string(image.value().soname());
-		if (Module *existing = registry_.findBySoname(soname))
+		if (const auto *existing = registry_.findHostPreload(path, soname))
 		{
 			if (trace) trace->candidate("soname", "reused");
 			return existing->handle;
@@ -611,8 +601,8 @@ Result<uint64_t> ModuleLoader::loadResolvedPath(const std::string &path, std::st
 	const auto next_id = next_tls_module_id_;
 	const auto next_base = next_base_;
 
-	auto module = loadImage(path, std::move(image).value(), input.value().mapping, namespace_name,
-		options, std::move(guest_path), trace);
+	auto module = loadImage(path, std::move(image).value(), std::move(opened).value(), input.value().mapping,
+		namespace_name, options, std::move(guest_path), trace);
 	if (module.ok()) return module.value()->handle;
 
 	initializers_.resize(first_initializer);
@@ -652,7 +642,7 @@ Result<uint64_t> ModuleLoader::loadResolvedPath(const std::string &path, std::st
 }
 
 Result<Module *> ModuleLoader::loadImage(const std::string &path, ElfImage parsed,
-	const MappedFileSlice &mapping, std::string_view namespace_name, const DlOpenOptions &options,
+	vfs::LibraryFile file, const MappedFileSlice &mapping, std::string_view namespace_name, const DlOpenOptions &options,
 	std::string guest_path, observer::LoadTrace *trace)
 {
 	if (trace) trace->enter(LoadStage::Map);
@@ -660,6 +650,7 @@ Result<Module *> ModuleLoader::loadImage(const std::string &path, ElfImage parse
 
 	Module module;
 	module.path = path;
+	module.backing = std::move(file);
 	module.directory = std::filesystem::path(path).parent_path().string();
 	module.guest_path = std::move(guest_path);
 	module.soname = elf.soname().empty() ? std::filesystem::path(path).filename().string() :
