@@ -1,0 +1,22 @@
+# build
+build/
+build-*/
+compile_commands.json
+.cache/
+
+# APK 一律不入库（包括目标项目的精简 APK）
+*.apk
+
+# 产物
+*.o
+*.a
+*.so
+code/tests/guest_so/out/
+
+# 编辑器
+.idea/
+.vscode/
+*.swp
+
+# 分析 trace 输出（各 runner 的 --trace DIR）
+trace_logs/

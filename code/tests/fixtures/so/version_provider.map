@@ -1,0 +1,2 @@
+ABI_1 { global: version_answer; version_state; };
+ABI_2 { global: version_answer; version_state; } ABI_1;

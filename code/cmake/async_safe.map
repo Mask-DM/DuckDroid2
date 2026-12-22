@@ -1,0 +1,4 @@
+{
+  global: async_safe_write_log;
+  local: *;
+};

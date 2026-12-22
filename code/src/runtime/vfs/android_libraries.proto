@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: GPL-2.0-only
+syntax = "proto3";
+
+package duckemu.runtime.vfs.metadata;
+option optimize_for = LITE_RUNTIME;
+
+// Wire-compatible subsets of Android platform metadata. Only the native library lists
+// consumed by standalone SO loading are needed here.
+// build/soong/linkerconfig/proto/linker_config.proto
+message SystemLinkerConfig {
+  repeated string require_libs = 4;
+}
+
+// system/apex/proto/apex_manifest.proto
+message ApexManifest {
+  string name = 1;
+  repeated string provide_native_libs = 7;
+}

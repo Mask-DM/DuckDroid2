@@ -1,0 +1,4 @@
+{
+  global: check_property_exec;
+  local: *;
+};

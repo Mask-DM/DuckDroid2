@@ -1,0 +1,21 @@
+bionic android-15.0.0_r36 8d67ca893c1523eb926b9080dbe4e2ffd2a27ba1
+system/core android-15.0.0_r36 00c7fec1bb09f3284aad6a6f96d2f63dfc3650ad
+external/arm-optimized-routines android-15.0.0_r36 412f47f9e737e10ed5cc46ec6a8d7fa2264f8a14
+external/llvm-libc android-15.0.0_r36 71db0c75aadcf003ffe3238005f61d7618a3fead
+external/scudo android-15.0.0_r36 76559068c068bd27e82aff38fac3bfc865233bca
+external/gwp_asan android-15.0.0_r36 b302aa5039729da396909ef03e815160dab4448c
+build/make android-15.0.0_r36 d9611a86f6614b2d8b0367f81a825858dfd2207f
+system/logging android-15.0.0_r3 54d3fa266d2123c0b076c646fae60d049311052a
+system/libbase android-15.0.0_r3 68f963c62f7fddc70c34df141d943ae0f7631020
+external/libcxx android-15.0.0_r3 2f319446c4928d735acca37bb442caefb0d77c5b
+external/libcxxabi android-15.0.0_r3 ac480ab8a10a51c4e2ddea4b6637adeed67da3e5
+external/compiler-rt android-15.0.0_r3 bbd7cfe213ffa109e98ea8621f66c85f8ed95949
+libnativehelper android-15.0.0_r3 3ca43dfe2bf4613852df0303531fa8ecf4b7063c
+external/zlib android-15.0.0_r36 86ee64e75fa5f8bce2c8c356138035642429cd05
+toolchain/llvm-project LLVM f142f8afe21bceb00fb495468aa0b5043e98c419
+toolchain/llvm-project/compiler-rt/include/sanitizer Android NDK r27 Clang 18 headers only
+toolchain/llvm-project/LICENSE.TXT LLVM license
+frameworks/base android-15.0.0_r5 cc8bb19595c661f5cf42f330457000e643c67d1b
+frameworks/native android-15.0.0_r3 f7274fca5e36082674740bc6c976f73c4578d009
+art android-platform-15.0.0_r8 bebbc3cc49f2d9d5420197df0a336fbc3fcbea40
+libcore android-platform-15.0.0_r4 a996d969fdd17c6707b84544e5d1c35e0c25b5cb

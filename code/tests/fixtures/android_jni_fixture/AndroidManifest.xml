@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-2.0-only -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.duckdroid.fixture.backendjni"
+    android:versionCode="1"
+    android:versionName="1.0">
+    <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="35" />
+    <application android:label="DuckDroid JNI fixture"
+        android:extractNativeLibs="true" />
+    <instrumentation android:name=".NativeInstrumentation"
+        android:targetPackage="org.duckdroid.fixture.backendjni"
+        android:label="DuckDroid native initialization" />
+</manifest>
