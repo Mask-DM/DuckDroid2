@@ -137,6 +137,15 @@ Result<uint64_t> RuntimeInstance::Impl::open(std::string_view name, uint64_t cal
 		return failed(loaded.error());
 	}
 
+	// Mapping is committed. Keep this graph's constructors out of nested
+	// loads, and never resume a guest with a partially initialized module.
+	const auto initializers = modules->takeInitializers();
+	auto aborted = [&](const Error &error) -> Result<uint64_t> {
+		state = State::Faulted;
+		return failed(Error{ error.code == ErrorCode::Timeout ? ErrorCode::Timeout : ErrorCode::EmulationFault,
+			"dlopen: " + error.message });
+	};
+
 	// The rest mirrors loadLibrary, but through the nested engine frame: this
 	// thread is already inside uc_emu_start, so scheduler->callFunction (which
 	// posts to the main thread) would deadlock or be refused.
@@ -146,20 +155,19 @@ Result<uint64_t> RuntimeInstance::Impl::open(std::string_view name, uint64_t cal
 		auto implementation = resolveIfunc(fixup.resolver, call_guest);
 		if (!implementation.ok())
 		{
-			return failed(implementation.error());
+			return aborted(implementation.error());
 		}
 		modules->retainIfuncProvider(fixup, implementation.value());
 		const uint64_t value = implementation.value().value() + fixup.addend;
 		if (auto written = memory.write(fixup.place, &value, sizeof(value)); !written.ok())
 		{
-			return failed(written.error());
+			return aborted(written.error());
 		}
 	}
 
 	if (auto updated = updateCfiShadow(call_guest); !updated.ok())
 	{
-		(void)modules->takeInitializers();
-		return failed(updated.error());
+		return aborted(updated.error());
 	}
 
 	// A guest dlopen can be the first thing that brings in the real libc. Its
@@ -167,13 +175,13 @@ Result<uint64_t> RuntimeInstance::Impl::open(std::string_view name, uint64_t cal
 	// finalized layout before any constructor of this graph runs.
 	finalizeStaticTlsIfReady();
 
-	for (const loader::Initializer &initializer : modules->takeInitializers())
+	for (const loader::Initializer &initializer : initializers)
 	{
 		load_trace.enter(observer::LoadStage::Constructor);
 		auto called = call_guest(initializer.function, constructor_args);
 		if (!called.ok())
 		{
-			return failed(called.error());
+			return aborted(called.error());
 		}
 	}
 
@@ -217,26 +225,63 @@ Result<void> RuntimeInstance::Impl::close(uint64_t handle, bool allow_unload, co
 	auto *module = modules->registry().findByHandle(handle);
 	if (!module || !module->guest_opens)
 		return Error{ ErrorCode::InvalidArgument, "dlclose: invalid or already closed handle" };
-	if (module->guest_opens > 1 || module->pinned || module->is_virtual)
+	--module->guest_opens;
+	auto result = unloadIfUnused(*module, allow_unload, call_guest);
+	// Before the first finalizer a refusal leaves the caller's handle valid.
+	if (!result.ok() && state != State::Faulted) ++module->guest_opens;
+	return result;
+}
+
+Result<void> RuntimeInstance::Impl::threadLocalDtor(uint64_t dso, bool add, bool allow_unload,
+	const GuestCall &call_guest)
+{
+	if (!dso) return {};
+	auto *owner = modules->registry().findContaining(dso);
+	if (!owner) return Error{ ErrorCode::EmulationFault, "TLS destructor has an unknown DSO handle" };
+
+	// __cxa_thread_atexit_impl owns the per-thread list. Android's linker
+	// holds one reference to the loading group per distinct DSO handle.
+	auto &root = modules->localGroupRoot(*owner);
+	if (add)
 	{
-		--module->guest_opens;
+		auto &count = root.tls_dtors[dso];
+		if (count == UINT64_MAX)
+			return Error{ ErrorCode::EmulationFault, "TLS destructor reference count overflow" };
+		++count;
 		return {};
 	}
 
-	const auto order = modules->unloadOrder(*module);
+	const auto ref = root.tls_dtors.find(dso);
+	if (ref == root.tls_dtors.end())
+		return Error{ ErrorCode::EmulationFault, "unbalanced TLS destructor removal" };
+	if (--ref->second) return {};
+	root.tls_dtors.erase(ref);
+	return unloadIfUnused(root, allow_unload, call_guest);
+}
+
+Result<void> RuntimeInstance::Impl::unloadIfUnused(loader::Module &module, bool allow_unload,
+	const GuestCall &call_guest)
+{
+	if (module.guest_opens || module.pinned || module.is_virtual || !module.tls_dtors.empty()) return {};
+	const auto order = modules->unloadOrder(module);
 	if (!allow_unload && !order.empty())
 		return Error{ ErrorCode::Unsupported, "dlclose: unloading inside a loader callback is unsupported" };
-	// Check the entire closure before consuming the handle or calling any fini.
+	// Check the entire closure before calling any fini.
 	for (const auto *entry : order)
 	{
 		if (entry->has_tls)
-			return Error{ ErrorCode::Unsupported, "dlclose: PT_TLS unload is unsupported: " + entry->soname };
+		{
+			if (entry->tls_static)
+				return Error{ ErrorCode::Unsupported, "dlclose: static PT_TLS unload is unsupported: " + entry->soname };
+			if (!bionic_globals->matchesTlsModule(entry->tls_module_id, entry->tls_first_generation))
+				return Error{ ErrorCode::Internal, "dlclose: stale TLS module: " + entry->soname };
+			if (auto idle = bionic_globals->checkTlsTableIdle(); !idle.ok()) return idle.error();
+		}
 		if (jni && jni->world().hasNativeInRange(entry->base, entry->span))
 			return Error{ ErrorCode::Unsupported, "dlclose: JNI methods still registered: " + entry->soname };
 		if (!call_guest && (entry->fini_function.value() || entry->fini_array_size))
 			return Error{ ErrorCode::Unsupported, "dlclose: missing guest call path" };
 	}
-	--module->guest_opens;
 	// Guest destructors have irreversible side effects. A partial teardown
 	// must not leave an instance that can re-run them or reuse stale code.
 	auto failed = [this](const Error &error) -> Result<void> {
@@ -280,76 +325,22 @@ Result<GuestVA> RuntimeInstance::Impl::resolveIfunc(GuestVA resolver, const Gues
 	return GuestVA{ static_cast<uint64_t>(called.value()) };
 }
 
-int64_t RuntimeInstance::Impl::resolveDynamicTls(HostCallArgs &args)
+Result<int64_t> RuntimeInstance::Impl::resolveDynamicTls(HostCallArgs &args)
 {
-	// The compiler's TLSDESC sequence loads the descriptor's func into x1 and
-	// calls it with x0 = &descriptor. The descriptor argument points at
-	// TlsDynamicResolverArg { generation, { module_id, offset } }.
+	// x0 points to { resolver, &{ generation, TlsIndex } }.
 	const uint64_t descriptor = args.x[0];
 	uint64_t arg = 0;
-	if (!memory.read(GuestVA{ descriptor + 8 }, &arg, sizeof(arg)).ok() || arg == 0)
-	{
-		DUCKEMU_ERROR("dynamic tlsdesc: unreadable descriptor at 0x%llx",
-			static_cast<unsigned long long>(descriptor));
-		return 0;
-	}
+	if (!descriptor || descriptor > UINT64_MAX - 15 ||
+	    !memory.read(GuestVA{ descriptor + 8 }, &arg, sizeof(arg)).ok() || !arg)
+		return Error{ ErrorCode::EmulationFault, "dynamic TLSDESC: unreadable descriptor" };
+	uint64_t words[3];
+	if (arg > UINT64_MAX - (sizeof(words) - 1) || !memory.read(GuestVA{ arg }, words, sizeof(words)).ok())
+		return Error{ ErrorCode::EmulationFault, "dynamic TLSDESC: unreadable argument" };
 
-	uint64_t generation = 0;
-	uint64_t module_id = 0;
-	uint64_t offset = 0;
-	if (!memory.read(GuestVA{ arg }, &generation, sizeof(generation)).ok() ||
-	    !memory.read(GuestVA{ arg + 8 }, &module_id, sizeof(module_id)).ok() ||
-	    !memory.read(GuestVA{ arg + 16 }, &offset, sizeof(offset)).ok())
-	{
-		DUCKEMU_ERROR("dynamic tlsdesc: unreadable argument at 0x%llx",
-			static_cast<unsigned long long>(arg));
-		return 0;
-	}
-
-	const uint64_t thread_pointer = args.thread_pointer;
-	uint64_t dtv_generation = 0;
-	if (thread_pointer != 0 &&
-	    memory.read(GuestVA{ thread_pointer }, &dtv_generation, sizeof(dtv_generation)).ok() &&
-	    dtv_generation != 0)
-	{
-		uint64_t current_generation = 0;
-		uint64_t module_pointer = 0;
-		// bionic's fast path: current >= module generation and the DTV slot is
-		// live. modules[] starts one word after the generation field, and the
-		// id is 1-based, so modules[id] is at generation + id * 8.
-		if (memory.read(GuestVA{ dtv_generation }, &current_generation, sizeof(current_generation)).ok() &&
-		    current_generation >= generation && module_id != 0 &&
-		    memory.read(GuestVA{ dtv_generation + module_id * sizeof(uint64_t) },
-			    &module_pointer,
-			    sizeof(module_pointer))
-			    .ok() &&
-		    module_pointer != 0)
-		{
-			return static_cast<int64_t>(module_pointer + offset - thread_pointer);
-		}
-	}
-
-	// Slow path: libc's __tls_get_addr owns DTV growth, dynamic-block
-	// allocation (through tls_allocator) and image copying. Run it nested on
-	// this thread; TlsIndex is already at arg + 8.
-	if (!args.call_guest)
-	{
-		DUCKEMU_ERROR("dynamic tlsdesc: no guest call path");
-		return 0;
-	}
-	auto tls_get_addr = modules->lookupGlobal("__tls_get_addr");
-	if (!tls_get_addr.ok())
-	{
-		DUCKEMU_ERROR("dynamic tlsdesc: __tls_get_addr is not loaded");
-		return 0;
-	}
-	auto called = args.call_guest(tls_get_addr.value(), { arg + 8 });
-	if (!called.ok())
-	{
-		DUCKEMU_ERROR("dynamic tlsdesc: __tls_get_addr failed: %s", called.error().message.c_str());
-		return 0;
-	}
-	return called.value() - static_cast<int64_t>(thread_pointer);
+	auto address = dynamicTlsAddress(words[1], words[0], words[2], args.thread_pointer,
+		GuestVA{ arg + 8 }, args.call_guest);
+	if (!address.ok()) return address.error();
+	return static_cast<int64_t>(address.value().value() - args.thread_pointer);
 }
 
 void RuntimeInstance::Impl::finalizeStaticTlsIfReady()
@@ -416,53 +407,39 @@ Result<GuestVA> RuntimeInstance::Impl::resolveTlsAddress(const loader::Module &o
 		return GuestVA{ thread_pointer + static_cast<uint64_t>(owner.tls_offset) + value };
 	}
 
-	// Fast path mirrors the TLSDESC resolver: a live DTV slot for this module
-	// already exists in the calling thread.
-	uint64_t generation_pointer = 0;
-	if (thread_pointer != 0 &&
-	    memory.read(GuestVA{ thread_pointer }, &generation_pointer, sizeof(generation_pointer)).ok() &&
-	    generation_pointer != 0)
-	{
-		uint64_t current_generation = 0;
-		uint64_t module_pointer = 0;
-		if (memory.read(GuestVA{ generation_pointer }, &current_generation, sizeof(current_generation)).ok() &&
-		    current_generation >= owner.tls_first_generation &&
-		    memory.read(GuestVA{ generation_pointer + owner.tls_module_id * sizeof(uint64_t) },
-			    &module_pointer,
-			    sizeof(module_pointer))
-			    .ok() &&
-		    module_pointer != 0)
-		{
-			return GuestVA{ module_pointer + value };
-		}
-	}
+	return dynamicTlsAddress(owner.tls_module_id, owner.tls_first_generation, value,
+		thread_pointer, GuestVA{}, call_guest);
+}
 
-	// bionic's get_tls_block_for_this_thread(should_alloc=true).
+Result<GuestVA> RuntimeInstance::Impl::dynamicTlsAddress(uint64_t id, uint64_t generation, uint64_t offset,
+	uint64_t thread_pointer, GuestVA index, const GuestCall &call_guest)
+{
+	// A DTV may still contain a block from an earlier use of the same ID.
+	if (!thread_pointer || !bionic_globals->matchesTlsModule(id, generation))
+		return Error{ ErrorCode::EmulationFault, "dynamic TLS: missing thread or stale module" };
+	uint64_t dtv = 0, current_generation = 0, block = 0;
+	if (memory.read(GuestVA{ thread_pointer }, &dtv, sizeof(dtv)).ok() && dtv &&
+	    memory.read(GuestVA{ dtv }, &current_generation, sizeof(current_generation)).ok() &&
+	    current_generation >= generation &&
+	    memory.read(GuestVA{ dtv + id * sizeof(uint64_t) }, &block, sizeof(block)).ok() && block)
+		return GuestVA{ block + offset };
+
+	// libc owns DTV growth and old-block reclamation. TLSDESC already has
+	// a guest TlsIndex, whereas a dlsym lookup must supply its own.
 	if (!call_guest)
+		return Error{ ErrorCode::Unsupported, "dynamic TLS lookup needs a guest call path" };
+	if (index.is_null())
 	{
-		return Error{ ErrorCode::Unsupported,
-			"dlsym of a dynamic TLS symbol needs a guest call path" };
-	}
-	auto scratch = ensureTlsIndexScratch();
-	if (!scratch.ok())
-	{
-		return scratch.error();
-	}
-	const uint64_t index[2] = { owner.tls_module_id, value };
-	if (auto written = memory.write(scratch.value(), index, sizeof(index)); !written.ok())
-	{
-		return written.error();
+		auto scratch = ensureTlsIndexScratch();
+		if (!scratch.ok()) return scratch.error();
+		index = scratch.value();
+		const uint64_t words[2] = { id, offset };
+		if (auto written = memory.write(index, words, sizeof(words)); !written.ok()) return written.error();
 	}
 	auto tls_get_addr = modules->lookupGlobal("__tls_get_addr");
-	if (!tls_get_addr.ok())
-	{
-		return tls_get_addr.error();
-	}
-	auto called = call_guest(tls_get_addr.value(), { scratch.value().value() });
-	if (!called.ok())
-	{
-		return called.error();
-	}
+	if (!tls_get_addr.ok()) return tls_get_addr.error();
+	auto called = call_guest(tls_get_addr.value(), { index.value() });
+	if (!called.ok()) return called.error();
 	return GuestVA{ static_cast<uint64_t>(called.value()) };
 }
 
@@ -1273,6 +1250,13 @@ Result<RuntimeInstance::LibraryLoadInfo> RuntimeInstance::loadModule(std::string
 		return init->timeout();
 	}
 	uint64_t handle = 0;
+	// After mapping has committed, initialization errors are terminal.
+	// Retain the original host error even when the instance is unusable.
+	auto aborted = [this](Error error) {
+		impl_->state = Impl::State::Faulted;
+		return error;
+	};
+	std::vector<loader::Initializer> initializers;
 	std::vector<loader::IfuncFixup> ifunc_fixups;
 	{
 		// Mapping and relocation must not race a running engine; constructors
@@ -1286,26 +1270,26 @@ Result<RuntimeInstance::LibraryLoadInfo> RuntimeInstance::loadModule(std::string
 		}
 		if (preparing) init->enter(phase + ".dependencies");
 		auto loaded = impl_->modules->load(path);
-		if (preparing && init->expired())
-		{
-			return init->timeout();
-		}
-		if (preparing && loaded.ok()) init->enter(phase + ".relocation");
+
 		if (!loaded.ok())
 		{
 			// The loader has unwound this graph. Never run pending callbacks
 			// on the failed facade path.
 			(void)impl_->modules->takeInitializers();
 			(void)impl_->modules->takeIfuncFixups();
+			if (preparing && init->expired()) return init->timeout();
 			return loaded.error();
 		}
 		handle = loaded.value();
+		initializers = impl_->modules->takeInitializers();
 		ifunc_fixups = impl_->modules->takeIfuncFixups();
+		if (preparing && init->expired()) return aborted(init->timeout());
+		if (preparing) init->enter(phase + ".relocation");
 		if (!ifunc_fixups.empty())
 		{
 			if (auto ensured = impl_->ensureIfuncArg(); !ensured.ok())
 			{
-				return ensured.error();
+				return aborted(ensured.error());
 			}
 		}
 	}
@@ -1323,11 +1307,11 @@ Result<RuntimeInstance::LibraryLoadInfo> RuntimeInstance::loadModule(std::string
 		}
 		if (!call.ok())
 		{
-			return call.error();
+			return aborted(call.error());
 		}
 		if (call.value().exit_code.has_value())
 		{
-			return Error{ ErrorCode::Unsupported, "an IFUNC resolver called exit_group" };
+			return aborted(Error{ ErrorCode::Unsupported, "an IFUNC resolver called exit_group" });
 		}
 		const uint64_t value = call.value().return_value + fixup.addend;
 		auto execution = impl_->scheduler->lockExecution();
@@ -1335,7 +1319,7 @@ Result<RuntimeInstance::LibraryLoadInfo> RuntimeInstance::loadModule(std::string
 		auto written = impl_->memory.write(fixup.place, &value, sizeof(value));
 		if (!written.ok())
 		{
-			return written.error();
+			return aborted(written.error());
 		}
 	}
 
@@ -1360,8 +1344,7 @@ Result<RuntimeInstance::LibraryLoadInfo> RuntimeInstance::loadModule(std::string
 		});
 	if (!updated.ok())
 	{
-		(void)impl_->modules->takeInitializers();
-		return updated.error();
+		return aborted(updated.error());
 	}
 
 	// The layout is published once the startup graph is complete and closed:
@@ -1377,13 +1360,10 @@ Result<RuntimeInstance::LibraryLoadInfo> RuntimeInstance::loadModule(std::string
 	{
 		if (auto prepared = before_initializers(handle); !prepared.ok())
 		{
-			(void)impl_->modules->takeInitializers();
-			impl_->state = Impl::State::Faulted;
-			return prepared.error();
+			return aborted(prepared.error());
 		}
 	}
 
-	const std::vector<loader::Initializer> initializers = impl_->modules->takeInitializers();
 	layout.unlock();
 	if (!impl_->config.run_module_initializers)
 	{
@@ -1399,15 +1379,15 @@ Result<RuntimeInstance::LibraryLoadInfo> RuntimeInstance::loadModule(std::string
 		}
 		if (auto error = takeManagedCodeError())
 		{
-			return std::move(*error);
+			return aborted(std::move(*error));
 		}
 		if (!call.ok())
 		{
-			return call.error();
+			return aborted(call.error());
 		}
 		if (call.value().exit_code.has_value())
 		{
-			return Error{ ErrorCode::Unsupported, "a module constructor called exit_group" };
+			return aborted(Error{ ErrorCode::Unsupported, "a module constructor called exit_group" });
 		}
 	}
 

@@ -892,8 +892,10 @@ Result<uint64_t> JavaWorld::findArrayClass(std::string_view descriptor)
 	return findArrayClass(descriptor, default_loader_);
 }
 
-Result<uint64_t> JavaWorld::findArrayClass(std::string_view descriptor, uint64_t loader)
+Result<uint64_t> JavaWorld::findArrayClass(std::string_view descriptor, uint64_t loader,
+	std::string_view *missing_component)
 {
+	if (missing_component) *missing_component = {};
 	if (!knownLoader(loader)) return Error{ ErrorCode::InvalidArgument, "unknown class loader" };
 	if (descriptor.size() < 2 || descriptor.front() != '[')
 	{
@@ -925,16 +927,22 @@ Result<uint64_t> JavaWorld::findArrayClass(std::string_view descriptor, uint64_t
 		}
 		const std::string_view element = descriptor.substr(index);
 		const std::string_view element_class = element.substr(1, element.size() - 2);
+		if (element_class.front() == '/' || element_class.back() == '/' ||
+			element_class.find("//") != std::string_view::npos ||
+			element_class.find_first_of("[.;") != std::string_view::npos ||
+			element_class.find('\0') != std::string_view::npos)
+			return Error{ ErrorCode::NotFound, "invalid array element name" };
 		auto resolved = resolveClass(element_class, loader);
 		if (!resolved.ok()) return resolved.error();
 		component = resolved.value();
 		if (component == 0)
 		{
+			if (missing_component) *missing_component = element_class;
 			return Error{ ErrorCode::NotFound,
 				"array element class is not declared: " + std::string(element_class) };
 		}
 	}
-	else if (std::strchr("ZBCSIJFD", tag) == nullptr || index + 1 != descriptor.size())
+	else if (!tag || std::strchr("ZBCSIJFD", tag) == nullptr || index + 1 != descriptor.size())
 	{
 		return Error{ ErrorCode::NotFound,
 			"malformed array descriptor: " + std::string(descriptor) };
@@ -1054,24 +1062,33 @@ Result<uint64_t> JavaWorld::resolveMethod(uint64_t class_object, std::string_vie
 	return declared;
 }
 
+// The ART lookup protocol reports a miss without exporting the throwable.
+// Only a JNI FindClass miss sets a pending exception. Internal probes and
+// parent-loader delegation must stay side-effect free.
+Result<uint64_t> JavaWorld::classLookupException(std::string_view missing, uint32_t tid)
+{
+	auto type = resolveClass("java/lang/ClassNotFoundException", 0);
+	if (!type.ok()) return type.error();
+	if (!type.value()) return Error{ ErrorCode::NotFound, "ART lacks ClassNotFoundException" };
+	auto ctor = resolveMethod(type.value(), "<init>", "(Ljava/lang/String;)V", false);
+	if (!ctor.ok()) return ctor.error();
+	const auto *record = method(ctor.value());
+	if (!record || !record->managed_constructor)
+		return Error{ ErrorCode::NotFound, "ART lacks ClassNotFoundException(String)" };
+	// The wire protocol accepts a String by value. Do not allocate an
+	// unreferenced local String in the JNI arena for each failed lookup.
+	const std::array<ManagedValue, 1> arguments{ utf8ToUtf16(descriptorToClassName(missing)) };
+	InvokeContext call;
+	call.tid = tid;
+	auto object = invokeManaged(*record, call, arguments);
+	if (!object.ok()) return object.error();
+	return call.thrown ? call.thrown : object.value();
+}
+
 Result<uint64_t> JavaWorld::invokeManaged(const MethodRecord &target, InvokeContext &call)
 {
-	const auto scope = qualifier(target.class_object);
-	const auto descriptor = managedOwner(*classRecord(target.class_object));
-	const bool constructing = target.name == "<init>";
-	if (call.args.size() != target.parsed.args.size() || (constructing && call.receiver))
+	if (call.args.size() != target.parsed.args.size() || (target.name == "<init>" && call.receiver))
 		return managedError({ ErrorCode::InvalidArgument, "invalid ART invocation arguments" });
-	std::optional<uint64_t> receiver;
-	const bool mirror = !target.is_static && descriptor == "java/lang/Class" && isClassObject(call.receiver);
-	if (!target.is_static && !constructing && !mirror)
-	{
-		const ObjectRecord *object = objectRecord(call.receiver);
-		if (object == nullptr || object->managed_id == 0)
-		{
-			return managedError({ ErrorCode::InvalidArgument, "ART call requires an ART receiver" });
-		}
-		receiver = object->managed_id;
-	}
 	std::vector<ManagedValue> arguments;
 	arguments.reserve(call.args.size());
 	for (size_t i = 0; i < call.args.size(); ++i)
@@ -1082,6 +1099,26 @@ Result<uint64_t> JavaWorld::invokeManaged(const MethodRecord &target, InvokeCont
 			return managedError(argument.error());
 		}
 		arguments.push_back(std::move(argument).value());
+	}
+	return invokeManaged(target, call, arguments);
+}
+
+Result<uint64_t> JavaWorld::invokeManaged(const MethodRecord &target, InvokeContext &call,
+	std::span<const ManagedValue> arguments)
+{
+	const auto scope = qualifier(target.class_object);
+	const auto descriptor = managedOwner(*classRecord(target.class_object));
+	const bool constructing = target.name == "<init>";
+	std::optional<uint64_t> receiver;
+	const bool mirror = !target.is_static && descriptor == "java/lang/Class" && isClassObject(call.receiver);
+	if (!target.is_static && !constructing && !mirror)
+	{
+		const ObjectRecord *object = objectRecord(call.receiver);
+		if (object == nullptr || object->managed_id == 0)
+		{
+			return managedError({ ErrorCode::InvalidArgument, "ART call requires an ART receiver" });
+		}
+		receiver = object->managed_id;
 	}
 	auto uploaded = syncManagedArrays(true);
 	if (!uploaded.ok()) return uploaded.error();

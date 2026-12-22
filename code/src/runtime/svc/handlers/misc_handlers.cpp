@@ -386,7 +386,7 @@ int64_t sysRtSigprocmask(SyscallContext &ctx)
 		}
 	}
 	// As with rt_sigaction, an invalid output does not undo a completed update.
-	ctx.thread.blocked_signals = next & ~threads::kUnblockableSignals;
+	ctx.threads.setSignalMask(ctx.thread, next);
 	const GuestVA output{ ctx.args[2] };
 	if (!output.is_null() && !threads::signalMemoryAccessible(ctx.memory, output, sizeof(old), PermWrite))
 	{

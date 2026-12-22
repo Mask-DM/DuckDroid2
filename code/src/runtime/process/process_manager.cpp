@@ -831,6 +831,14 @@ threads::SignalAction *ProcessManager::findSignalAction(uint32_t signal)
 	return signal > 0 && signal <= signal_actions_.size() ? &signal_actions_[signal - 1] : nullptr;
 }
 
+bool ProcessManager::ignoresSignal(uint32_t signal) const
+{
+	// SIG_KERNEL_IGNORE_MASK on arm64. Query without consuming SA_RESETHAND.
+	const auto handler = signal_actions_[signal - 1].handler;
+	return handler == 1 || (!handler &&
+		(signal == threads::kChildSignalNumber || signal == 18 || signal == 23 || signal == 28));
+}
+
 threads::SignalAction ProcessManager::signalActionForDelivery(uint32_t signal)
 {
 	auto *action = findSignalAction(signal);
@@ -862,9 +870,7 @@ int64_t ProcessManager::signalAction(uint32_t signal, const threads::SignalActio
 		return svc::kError(svc::kEnosys);
 	*action = *next;
 	// do_sigaction flushes already pending signals even if they are blocked.
-	// SIG_KERNEL_IGNORE_MASK includes CHLD, CONT, URG and WINCH on arm64.
-	const bool default_ignore = signal == threads::kChildSignalNumber || signal == 18 || signal == 23 || signal == 28;
-	if (next->handler == 1 || (next->handler == 0 && default_ignore))
+	if (ignoresSignal(signal))
 	{
 		owner_.impl_->scheduler->discardPendingSignal(signal);
 		if (signal == threads::kChildSignalNumber) child_signal_pending_ = false;
@@ -904,7 +910,7 @@ int64_t ProcessManager::suspend(threads::RuntimeThread &thread, uint64_t signal_
 		return parked;
 	}
 	thread.saved_suspend_mask = thread.blocked_signals;
-	thread.blocked_signals = signal_mask;
+	owner_.impl_->scheduler->setSignalMask(thread, signal_mask);
 	if (owner_.impl_->scheduler->wakeThread(thread, threads::WakeReason::ProcessStateChanged))
 	{
 		suspend_waiters_.erase(std::remove(suspend_waiters_.begin(), suspend_waiters_.end(), &thread),

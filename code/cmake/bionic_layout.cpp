@@ -52,6 +52,7 @@ FIELD(kAuxvOffset, libc_shared_globals, auxv);
 FIELD(kStaticTlsLayoutOffset, libc_shared_globals, static_tls_layout);
 FIELD(kTlsGenerationOffset, libc_shared_globals, tls_modules.generation);
 FIELD(kTlsGenerationLibcOffset, libc_shared_globals, tls_modules.generation_libc_so);
+FIELD(kTlsRwlockOffset, libc_shared_globals, tls_modules.rwlock);
 FIELD(kTlsModuleCountOffset, libc_shared_globals, tls_modules.module_count);
 FIELD(kTlsStaticModuleCountOffset, libc_shared_globals, tls_modules.static_module_count);
 FIELD(kTlsModuleTableOffset, libc_shared_globals, tls_modules.module_table);

@@ -22,7 +22,6 @@ constexpr uint64_t kStringsSize = kGuestPageSize;
 using namespace tls::abi;
 static_assert(kSharedGlobalsSize <= kBlockSize);
 
-constexpr uint64_t kTlsModuleCapacity = 64;
 constexpr uint64_t kTlsStaticSlotNone = ~uint64_t{ 0 };
 
 // Guest records contain LP64 words. The generated offsets are byte offsets,
@@ -254,13 +253,12 @@ Result<void> BionicGlobals::initialize()
 	// The TlsModule table. libc walks it in __init_static_tls (new threads)
 	// and __tls_get_addr (dynamic TLS), so it must be guest-visible from the
 	// moment libc's pthread code can run.
-	auto module_table = memory_.map(kTlsModuleCapacity * kTlsModuleSize, PermReadWrite, "tls-modules");
+	auto module_table = memory_.map(tls_slot_generations_.size() * kTlsModuleSize, PermReadWrite, "tls-modules");
 	if (!module_table.ok())
 	{
 		return module_table.error();
 	}
 	tls_module_table_ = module_table.value();
-	tls_module_capacity_ = kTlsModuleCapacity;
 	if (auto written = writeU64(kTlsModuleTableOffset, tls_module_table_.value()); !written.ok())
 	{
 		return written;
@@ -293,7 +291,7 @@ void BionicGlobals::copyRuntimeStateFrom(const BionicGlobals &source)
 	tls_tcb_offset_ = source.tls_tcb_offset_;
 	tls_bionic_tls_offset_ = source.tls_bionic_tls_offset_;
 	tls_module_table_ = source.tls_module_table_;
-	tls_module_capacity_ = source.tls_module_capacity_;
+	tls_slot_generations_ = source.tls_slot_generations_;
 	tls_module_count_ = source.tls_module_count_;
 	tls_static_module_count_ = source.tls_static_module_count_;
 	tls_generation_ = source.tls_generation_;
@@ -376,21 +374,29 @@ Result<void> BionicGlobals::bumpTlsGeneration(uint64_t generation)
 	return memory_.write(GuestVA{ libc_copy.value() }, &generation, sizeof(generation));
 }
 
-Result<uint64_t> BionicGlobals::addTlsModule(uint32_t module_id, const TlsModuleSpec &spec, bool is_static)
+Result<void> BionicGlobals::checkTlsTableIdle() const
+{
+	// The execution lock excludes running guest CPUs. A thread can still
+	// be parked inside bionic's TLS critical section. The first 32-bit word
+	// is pthread_rwlock_internal_t::state in Android 15 pthread_rwlock.cpp.
+	uint32_t state = 0;
+	auto read = memory_.read(block_ + kTlsRwlockOffset, &state, sizeof(state));
+	if (!read.ok()) return read.error();
+	if (state != 0) return Error{ ErrorCode::Unsupported, "bionic TLS module table is busy" };
+	return {};
+}
+
+bool BionicGlobals::matchesTlsModule(uint64_t id, uint64_t generation) const
+{
+	return id != 0 && id <= tls_module_count_ && generation != 0 &&
+		tls_slot_generations_[id - 1] == generation;
+}
+
+Result<BionicGlobals::TlsRegistration> BionicGlobals::addTlsModule(const TlsModuleSpec &spec, bool is_static)
 {
 	if (block_.value() == 0 || tls_module_table_.value() == 0)
-	{
 		return Error{ ErrorCode::Internal, "bionic globals are not initialized" };
-	}
-	if (module_id == 0 || module_id > tls_module_capacity_)
-	{
-		return Error{ ErrorCode::OutOfMemory, "TLS module table is full" };
-	}
-	// bionic indexes the table with module_id - 1 and requires a dense table.
-	if (module_id != tls_module_count_ + 1)
-	{
-		return Error{ ErrorCode::InvalidArgument, "TLS modules must be registered in id order" };
-	}
+	if (auto idle = checkTlsTableIdle(); !idle.ok()) return idle.error();
 	if (is_static)
 	{
 		if (static_tls_finished_)
@@ -407,39 +413,40 @@ Result<uint64_t> BionicGlobals::addTlsModule(uint32_t module_id, const TlsModule
 		return Error{ ErrorCode::Internal, "dynamic TLS module registered before finalize" };
 	}
 
-	const uint64_t generation = ++tls_generation_;
-	const uint64_t entry =
-		tls_module_table_.value() + static_cast<uint64_t>(module_id - 1) * kTlsModuleSize;
+	uint32_t id = static_cast<uint32_t>(tls_static_module_count_) + 1;
+	while (id <= tls_module_count_ && tls_slot_generations_[id - 1]) ++id;
+	if (id > tls_slot_generations_.size())
+		return Error{ ErrorCode::OutOfMemory, "TLS module table is full" };
+	if (tls_generation_ == UINT64_MAX)
+		return Error{ ErrorCode::Internal, "TLS generation exhausted" };
+
+	const auto mark = tlsCheckpoint();
+	const uint64_t generation = tls_generation_ + 1;
 	auto record = encodeTlsModule(spec, generation);
 	if (!is_static) record.put<kTlsStaticOffset>(kTlsStaticSlotNone);
-	if (auto written = memory_.write(GuestVA{ entry }, record.words, sizeof(record.words)); !written.ok())
-	{
+	const GuestVA entry = tls_module_table_ + (id - 1) * kTlsModuleSize;
+	if (auto written = memory_.write(entry, record.words, sizeof(record.words)); !written.ok())
 		return written.error();
-	}
 
-	tls_module_count_ = module_id;
-	if (is_static)
+	tls_generation_ = generation;
+	tls_slot_generations_[id - 1] = generation;
+	tls_module_count_ = std::max<uint64_t>(tls_module_count_, id);
+	if (is_static) tls_static_module_count_ = id;
+	auto publish = [&]() -> Result<void> {
+		if (auto r = writeU64(kTlsModuleCountOffset, tls_module_count_); !r.ok()) return r;
+		if (auto r = writeU64(kTlsStaticModuleCountOffset, tls_static_module_count_); !r.ok()) return r;
+		return bumpTlsGeneration(generation);
+	};
+	if (auto result = publish(); !result.ok())
 	{
-		tls_static_module_count_ = module_id;
+		if (auto restored = rollbackTlsModules(mark); !restored.ok()) return restored.error();
+		// Unlike a later graph rollback, this registration was never
+		// published to libc. Restore the shared word and host counter too.
+		if (auto reset = writeU64(kTlsGenerationOffset, mark.generation); !reset.ok()) return reset.error();
+		tls_generation_ = mark.generation;
+		return result.error();
 	}
-	// Static registration happens before preinit, so the libc copy is usually
-	// still null here; dynamic registration must update it.
-	if (auto written = bumpTlsGeneration(generation); !written.ok())
-	{
-		abandonTlsModule(module_id);
-		return written.error();
-	}
-	if (auto written = writeU64(kTlsModuleCountOffset, tls_module_count_); !written.ok())
-	{
-		abandonTlsModule(module_id);
-		return written.error();
-	}
-	if (auto written = writeU64(kTlsStaticModuleCountOffset, tls_static_module_count_); !written.ok())
-	{
-		abandonTlsModule(module_id);
-		return written.error();
-	}
-	return generation;
+	return TlsRegistration{ id, generation };
 }
 
 void BionicGlobals::finalizeStaticTls()
@@ -454,43 +461,47 @@ void BionicGlobals::finalizeStaticTls()
 	(void)writeU64(kTlsStaticModuleCountOffset, tls_static_module_count_);
 }
 
-Result<void> BionicGlobals::rollbackTlsModules(uint32_t count)
+Result<void> BionicGlobals::clearTlsSlot(uint32_t id)
 {
-	if (count > tls_module_count_)
-		return Error{ ErrorCode::Internal, "invalid TLS module checkpoint" };
-	if (count == tls_module_count_) return {};
-
-	const uint64_t old_count = tls_module_count_;
-	tls_module_count_ = count;
-	tls_static_module_count_ = std::min(tls_static_module_count_, tls_module_count_);
-	if (auto r = writeU64(kTlsStaticModuleCountOffset, tls_static_module_count_); !r.ok()) return r;
-	if (auto r = writeU64(kTlsModuleCountOffset, tls_module_count_); !r.ok()) return r;
-
-	const GuestRecord<kTlsModuleSize> empty{};
-	for (uint64_t i = count; i < old_count; ++i)
-	{
-		const GuestVA address{ tls_module_table_.value() + i * kTlsModuleSize };
-		if (auto r = memory_.write(address, empty.words, sizeof(empty.words)); !r.ok()) return r;
-	}
+	// A zero-filled TlsModule would look like a static block at offset 0.
+	// libc releases each old dynamic block on DTV refresh or thread exit.
+	TlsModuleSpec empty;
+	empty.init_ptr = block_; // bionic requires non-null even with a zero-sized image.
+	const auto record = encodeTlsModule(empty, 0);
+	const GuestVA address = tls_module_table_ + (id - 1) * kTlsModuleSize;
+	auto written = memory_.write(address, record.words, sizeof(record.words));
+	if (!written.ok()) return written.error();
+	tls_slot_generations_[id - 1] = 0;
 	return {};
 }
 
-void BionicGlobals::abandonTlsModule(uint32_t module_id)
+Result<void> BionicGlobals::removeDynamicTls(uint32_t id, uint64_t generation)
 {
-	if (block_.value() == 0 || tls_module_table_.value() == 0 || module_id == 0 ||
-	    module_id > tls_module_count_)
+	if (id <= tls_static_module_count_ || !matchesTlsModule(id, generation))
+		return Error{ ErrorCode::InvalidArgument, "stale or static TLS module" };
+	if (auto idle = checkTlsTableIdle(); !idle.ok()) return idle.error();
+	// Android 15's unregister_tls_module only vacates the slot. Registration
+	// publishes the next generation before a DTV can reuse the same index.
+	return clearTlsSlot(id);
+}
+
+Result<void> BionicGlobals::rollbackTlsModules(TlsCheckpoint mark)
+{
+	if (mark.count > tls_module_count_ || mark.generation > tls_generation_)
+		return Error{ ErrorCode::Internal, "invalid TLS module checkpoint" };
+	if (mark.generation == tls_generation_) return {};
+
+	// No guest code runs during relocation. Only slots allocated since
+	// this checkpoint can have changed, including holes below mark.count.
+	for (uint32_t id = 1; id <= tls_module_count_; ++id)
 	{
-		return;
+		if (tls_slot_generations_[id - 1] <= mark.generation) continue;
+		if (auto cleared = clearTlsSlot(id); !cleared.ok()) return cleared.error();
 	}
-	const uint64_t entry =
-		tls_module_table_.value() + static_cast<uint64_t>(module_id - 1) * kTlsModuleSize;
-	// Keep static_offset intact so __init_static_tls still treats the slot as
-	// part of the static prefix. A zero init_size skips its image copy.
-	TlsModuleSpec empty;
-	empty.init_ptr = block_; // bionic requires a non-null pointer for empty segments.
-	(void)memory_.read(GuestVA{ entry + kTlsStaticOffset }, &empty.static_offset, sizeof(empty.static_offset));
-	const auto record = encodeTlsModule(empty, 0);
-	(void)memory_.write(GuestVA{ entry }, record.words, sizeof(record.words));
+	tls_module_count_ = mark.count;
+	tls_static_module_count_ = std::min(tls_static_module_count_, mark.count);
+	if (auto r = writeU64(kTlsStaticModuleCountOffset, tls_static_module_count_); !r.ok()) return r;
+	return writeU64(kTlsModuleCountOffset, tls_module_count_);
 }
 
 } // namespace duckemu::runtime::loader

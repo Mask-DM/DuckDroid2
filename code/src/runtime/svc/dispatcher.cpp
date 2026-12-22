@@ -532,8 +532,10 @@ std::optional<int64_t> SvcDispatcher::invokeHostStub(uc_engine *uc,
 	if (!result.ok())
 	{
 		event.support = observer::SvcSupport::Unsupported;
-		if (result.error().code == ErrorCode::Unsupported ||
-			(result.error().code == ErrorCode::EmulationFault && thunks_.sourceOf(index) == ThunkSource::VirtualBuiltin))
+		const auto source = thunks_.sourceOf(index);
+		if (source == ThunkSource::Runtime || result.error().code == ErrorCode::Unsupported ||
+			(source == ThunkSource::VirtualBuiltin && (result.error().code == ErrorCode::EmulationFault ||
+				result.error().code == ErrorCode::Timeout)))
 		{
 			// A void or pointer-returning platform entry has no general errno
 			// convention. Record the rejection and stop before the guest RET.

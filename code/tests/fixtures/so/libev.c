@@ -1285,3 +1285,95 @@ long thread_fork_checks(struct ThreadForkFixture *fixture)
 	}
 	return 0;
 }
+
+typedef void (*tls_dtor_fn)(void *);
+typedef int (*tls_register_fn)(tls_dtor_fn, void *, void *);
+struct tls_fork_probe
+{
+	unsigned record;
+	unsigned after_inner;
+	thread_fork_create_fn create;
+	thread_fork_join_fn join;
+	thread_fork_pid_fn fork;
+	void *(*symbol)(void *, const char *);
+	int (*close)(void *);
+	tls_register_fn install;
+	void *handle;
+	void *dso;
+	tls_dtor_fn first;
+};
+
+// Preserve the actual DSO handle and callback chosen by libtls.so so both
+// workers can register against the same module through bionic.
+static int remember_tls_dtor(tls_dtor_fn fn, void *argument, void *dso)
+{
+	struct tls_fork_probe *probe = argument; // record is the first member.
+	if (!probe->first)
+	{
+		probe->first = fn;
+		probe->dso = dso;
+	}
+	return probe->install(fn, argument, dso);
+}
+
+static long run_tls_worker(struct tls_fork_probe *probe, void *(*entry)(void *))
+{
+	unsigned long thread;
+	if (probe->create(&thread, 0, entry, probe)) return -1;
+	void *result;
+	if (probe->join(thread, &result)) return -2;
+	return (long)result;
+}
+
+static void *fork_with_dtors(void *argument)
+{
+	struct tls_fork_probe *probe = argument;
+	volatile int *slot = probe->symbol(probe->handle, "g_tls");
+	if (!slot || *slot != 7) return (void *)-3;
+	*slot = 5;
+	if (probe->install(probe->first, &probe->record, probe->dso)) return (void *)-4;
+	if (probe->close(probe->handle) || probe->record) return (void *)-5;
+
+	const int pid = probe->fork();
+	if (pid == 0)
+	{
+		// No linker calls, allocation or pthread teardown in the child.
+		// Report the inherited worker's private TLS via the raw exit status.
+		int inherited = *slot;
+		*slot = 47;
+		sys1(94, inherited == 5 && !probe->record ? *slot : 101);
+		__builtin_unreachable();
+	}
+	if (pid < 0) return (void *)-6;
+	int status = 0;
+	long waited = sys4(260, pid, (long)&status, 0, 0);
+	if (waited == -4) waited = sys4(260, pid, (long)&status, 0, 0);
+	if (waited != pid || status != (47 << 8)) return (void *)-7;
+	if (*slot != 5 || probe->record) return (void *)-8;
+	return 0;
+}
+
+static void *hold_tls_while_forking(void *argument)
+{
+	struct tls_fork_probe *probe = argument;
+	int (*install_pair)(tls_register_fn, unsigned *) =
+		(int (*)(tls_register_fn, unsigned *))probe->symbol(probe->handle, "tls_register_dtors");
+	if (!install_pair || install_pair(remember_tls_dtor, &probe->record)) return (void *)-9;
+	if (!probe->first || !probe->dso) return (void *)-10;
+	long result = run_tls_worker(probe, fork_with_dtors);
+	probe->after_inner = probe->record;
+	return (void *)result;
+}
+
+long tls_fork_checks(thread_fork_create_fn create, thread_fork_join_fn join, thread_fork_pid_fn fork_fn,
+	void *(*open)(const char *, int), void *(*symbol)(void *, const char *), int (*close)(void *),
+	tls_register_fn install)
+{
+	struct tls_fork_probe probe = {
+		0, 0, create, join, fork_fn, symbol, close, install, open("libtls.so", 2 /* RTLD_NOW */), 0, 0
+	};
+	if (!probe.handle) return -11;
+	long result = run_tls_worker(&probe, hold_tls_while_forking);
+	if (result) return result;
+	return ((long)probe.after_inner << 32) | probe.record;
+}

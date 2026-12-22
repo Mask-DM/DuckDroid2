@@ -779,9 +779,13 @@ void runAddressSpaceCopy() {
     CHECK_RESULT(source.mapFixed(GuestVA{base}, bytes, PermReadWrite, "sparse-parent", false, true));
     CHECK_RESULT(child.mapFixed(GuestVA{0x100000}, kGuestPageSize, PermReadWrite, "replaced", false));
     constexpr uint64_t marker = 0x1122334455667788ULL;
-    for (uint64_t address : {base, guard, base + bytes - kGuestPageSize}) {
+    for (uint64_t address : {base, base + bytes - kGuestPageSize}) {
         CHECK_RESULT(source.write(GuestVA{address}, &marker, sizeof(marker)));
     }
+    // The only nonzero byte in a protected page is its very last byte.
+    constexpr GuestVA last{guard + kGuestPageSize - 1};
+    constexpr uint8_t tail = 0x80;
+    CHECK_RESULT(source.write(last, &tail, sizeof(tail)));
     CHECK_RESULT(source.protect(GuestVA{guard}, kGuestPageSize, PermNone));
     CHECK_RESULT(source.brk(GuestVA{0x30000100}));
     CHECK_RESULT(child.copyFrom(source));
@@ -799,10 +803,16 @@ void runAddressSpaceCopy() {
     }
     std::printf("  copy sparse 64 MiB: destination resident pages before reads=%zu\n", resident_pages);
     CHECK_EQ(resident_pages, 3);
-    CHECK_RESULT(child.protect(GuestVA{guard}, kGuestPageSize, PermReadWrite));
+    RuntimeMemory restored;
+    CHECK_RESULT(restored.restoreSnapshot(source.snapshot()));
+    for (auto *image : {&child, &restored}) {
+        CHECK_EQ(image->permissionsAt(GuestVA{guard}), PermNone);
+        CHECK_RESULT(image->protect(GuestVA{guard}, kGuestPageSize, PermReadWrite));
+        uint8_t result = 0;
+        CHECK_RESULT(image->read(last, &result, sizeof(result)));
+        CHECK_EQ(result, tail);
+    }
     uint64_t observed = 0;
-    CHECK_RESULT(child.read(GuestVA{guard}, &observed, sizeof(observed)));
-    CHECK_EQ(observed, marker);
     for (uint64_t address : {base + kGuestPageSize, guard - kGuestPageSize,
                              guard + kGuestPageSize, base + bytes - 2 * kGuestPageSize}) {
         observed = UINT64_MAX;

@@ -489,6 +489,8 @@ HostThunk VirtualBionic::makeStub(std::string_view symbol)
 				{
 					std::fprintf(stderr, "dlopen %s: %s\n", name.c_str(), opened.error().message.c_str());
 				}
+				if (opened.error().code == ErrorCode::EmulationFault || opened.error().code == ErrorCode::Timeout)
+					return opened.error();
 				recordError(*state, opened.error().message);
 				return 0;
 			}
@@ -543,6 +545,27 @@ HostThunk VirtualBionic::makeStub(std::string_view symbol)
 			}
 			state->error_pending = false;
 			return static_cast<int64_t>(state->error.value());
+		} };
+	}
+
+	if (symbol == "__loader_add_thread_local_dtor" || symbol == "__loader_remove_thread_local_dtor")
+	{
+		const bool add = symbol == "__loader_add_thread_local_dtor";
+		return HostThunk{ [state, add](HostCallArgs &args) -> Result<int64_t> {
+			std::lock_guard<std::recursive_mutex> lock(state->mutex);
+			if (!state->service) return missingService();
+			if (state->closing)
+				return Error{ ErrorCode::EmulationFault, "TLS destructor reference changed during unload" };
+			ScopedFlag closing(state->closing);
+			const bool allow_unload = !state->callback_active && state->scratch_used == 0;
+			auto result = state->service->threadLocalDtor(args.x[0], add, allow_unload, args.call_guest);
+			if (!result.ok())
+			{
+				const auto &error = result.error();
+				if (error.code == ErrorCode::Timeout || error.code == ErrorCode::Unsupported) return error;
+				return Error{ ErrorCode::EmulationFault, error.message };
+			}
+			return 0; // void entry point
 		} };
 	}
 

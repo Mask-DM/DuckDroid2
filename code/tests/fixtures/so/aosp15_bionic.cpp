@@ -55,7 +55,8 @@ extern "C" int check_bionic_thread(pid_t pid, pid_t tid, size_t stack_size, size
 // Interpret the host-produced records through the original bionic types and
 // compare with the AOSP segment reader, independent of the generated header.
 extern "C" int check_bionic_globals(const libc_shared_globals* shared, const TlsModule* modules,
-                                    size_t offset, bool abandoned) {
+                                    size_t offset, size_t generation, size_t second_generation,
+                                    size_t third_generation, bool rolled_back) {
     const auto& layout = shared->static_tls_layout;
     if (layout.offset_thread_pointer() != -MIN_TLS_SLOT * sizeof(void*)) return __LINE__;
     if (layout.offset_bionic_tcb() || layout.offset_bionic_tls() != 0x200) return __LINE__;
@@ -63,12 +64,24 @@ extern "C" int check_bionic_globals(const libc_shared_globals* shared, const Tls
     const auto& table = shared->tls_modules;
     if (!shared->auxv || !table.module_table || !shared->init_progname || !shared->init_environ)
         return __LINE__;
-    if (table.static_module_count != 1 || table.module_count != 2) return __LINE__;
-    if (modules[0].static_offset != offset || modules[1].static_offset != SIZE_MAX) return __LINE__;
-    if (modules[1].segment.aligned_size.size != 32 || modules[1].first_generation != 3) return __LINE__;
-    if (abandoned)
-        return modules[0].segment.init_size || modules[0].soinfo_ptr || modules[0].first_generation
-            ? __LINE__ : 0;
+    if (table.generation != generation || !table.generation_libc_so) return __LINE__;
+    if (table.static_module_count != 1 || table.module_count != (third_generation ? 3u : 2u)) return __LINE__;
+    if (modules[0].static_offset != offset) return __LINE__;
+    // Also inspect the cleared tail immediately after a failed load. It is
+    // outside module_count but still present in the copied backing storage.
+    const size_t slots = rolled_back ? 3 : table.module_count;
+    for (size_t index = 1; index < slots; ++index) {
+        const auto& module = modules[index];
+        const size_t first = index == 1 ? second_generation : third_generation;
+        if (module.static_offset != SIZE_MAX || module.first_generation != first) return __LINE__;
+        if (!module.segment.init_ptr) return __LINE__;
+        if (first == kTlsGenerationNone) {
+            if (module.soinfo_ptr || module.segment.aligned_size.size || module.segment.init_size)
+                return __LINE__;
+        } else if (!module.soinfo_ptr || module.segment.aligned_size.size != 32 || module.segment.init_size != 8) {
+            return __LINE__;
+        }
+    }
 
     ElfW(Phdr) phdr{};
     phdr.p_type = PT_TLS;
@@ -83,7 +96,7 @@ extern "C" int check_bionic_globals(const libc_shared_globals* shared, const Tls
         segment.aligned_size.align.value != expected.aligned_size.align.value ||
         segment.aligned_size.align.skew != expected.aligned_size.align.skew ||
         segment.init_size != expected.init_size || segment.init_ptr != expected.init_ptr ||
-        modules[0].first_generation != 2 || !modules[0].soinfo_ptr) return __LINE__;
+        modules[0].first_generation != kTlsGenerationFirst + 1 || !modules[0].soinfo_ptr) return __LINE__;
     return 0;
 }
 

@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -211,7 +212,11 @@ class JavaWorld
 	// class to be declared. A malformed descriptor or an unknown element class
 	// is NotFound.
 	Result<uint64_t> findArrayClass(std::string_view descriptor);
-	Result<uint64_t> findArrayClass(std::string_view descriptor, uint64_t loader);
+	// A missing object component is reported as a view into descriptor.
+	// Bad descriptors and backend failures leave the view empty.
+	Result<uint64_t> findArrayClass(std::string_view descriptor, uint64_t loader,
+		std::string_view *missing_component = nullptr);
+	Result<uint64_t> classLookupException(std::string_view missing, uint32_t tid);
 	// Returns the method id, or 0. Searches the class and its superclasses.
 	[[nodiscard]] uint64_t findMethod(uint64_t class_object,
 		std::string_view name,
@@ -382,6 +387,8 @@ class JavaWorld
 	Result<uint64_t> importObject(const ManagedObject &remote, bool exception);
 	Result<uint64_t> allocateObjectRecord(uint64_t class_object, uint64_t managed_id);
 	Result<uint64_t> invokeManaged(const MethodRecord &target, InvokeContext &call);
+	Result<uint64_t> invokeManaged(const MethodRecord &target, InvokeContext &call,
+		std::span<const ManagedValue> arguments);
 	Result<uint64_t> readManagedField(const FieldRecord &field, std::optional<uint64_t> receiver);
 	// Returns the array shell before walking its elements so aliases and cycles
 	// resolve to the same guest address during the iterative transfer.

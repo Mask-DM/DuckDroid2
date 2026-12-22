@@ -814,14 +814,15 @@ Result<void> ThreadScheduler::runPendingSignal(RuntimeThread &thread)
 	}
 	struct SignalContinuationScope
 	{
+		ThreadScheduler &scheduler;
 		RuntimeThread &owner;
 		bool previous;
 		~SignalContinuationScope()
 		{
-			owner.blocked_signals = owner.saved_suspend_mask;
+			scheduler.setSignalMask(owner, owner.saved_suspend_mask);
 			owner.host_signal_continuation = previous;
 		}
-	} continuation{thread, std::exchange(thread.host_signal_continuation, true)};
+	} continuation{*this, thread, std::exchange(thread.host_signal_continuation, true)};
 	const GuestVA handler = thread.pending_signal_handler;
 	thread.pending_signal_handler = {};
 	auto saved = thread.engine->saveContext();
@@ -1456,6 +1457,21 @@ int64_t ThreadScheduler::signalAction(uint32_t signal, const SignalAction *actio
 		return svc::kError(svc::kEnosys);
 	}
 	return process_manager_->signalAction(signal, action, previous);
+}
+
+void ThreadScheduler::setSignalMask(RuntimeThread &thread, uint64_t mask)
+{
+	const uint64_t old = std::exchange(thread.blocked_signals, mask & ~kUnblockableSignals);
+	const uint64_t unblocked = old & ~thread.blocked_signals;
+	if (!unblocked || !process_manager_) return;
+
+	// At return to userspace Linux dequeues ignored signals that can now
+	// reach this thread. Other threads may still be blocking the same signal.
+	const auto discard = [&](const PendingSignal &item) {
+		return (unblocked & signalBit(item.number)) && process_manager_->ignoresSignal(item.number);
+	};
+	std::erase_if(thread.pending_signals, discard);
+	std::erase_if(pending_signals_, discard);
 }
 
 uint64_t ThreadScheduler::pendingSignalMask(const RuntimeThread &thread) const

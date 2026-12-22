@@ -111,7 +111,9 @@ struct RuntimeInstance::Impl : loader::DlService
 	Result<uint64_t> createNamespace(const loader::DlNamespaceOptions &options) override;
 	Result<void> linkNamespaces(uint64_t from, uint64_t to, std::string_view sonames) override;
 	Result<GuestVA> resolveIfunc(GuestVA resolver, const GuestCall &call_guest);
-	int64_t resolveDynamicTls(HostCallArgs &args);
+	Result<int64_t> resolveDynamicTls(HostCallArgs &args);
+	Result<GuestVA> dynamicTlsAddress(uint64_t id, uint64_t generation, uint64_t offset,
+		uint64_t thread_pointer, GuestVA index, const GuestCall &call_guest);
 	Result<GuestVA> symbol(uint64_t handle,
 		std::string_view name,
 		uint64_t thread_pointer,
@@ -130,6 +132,9 @@ struct RuntimeInstance::Impl : loader::DlService
 		uint64_t &symbol_address) override;
 	std::vector<loader::DlModuleInfo> moduleList() override;
 	Result<void> close(uint64_t handle, bool allow_unload, const GuestCall &call_guest) override;
+	Result<void> threadLocalDtor(uint64_t dso, bool add, bool allow_unload,
+		const GuestCall &call_guest) override;
+	Result<void> unloadIfUnused(loader::Module &module, bool allow_unload, const GuestCall &call_guest);
 	Result<void> runDestructors(const loader::Module &module, const GuestCall &call_guest);
 
 	struct DebugTargetAdapter final : debug::Target

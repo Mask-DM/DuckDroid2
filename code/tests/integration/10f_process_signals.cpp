@@ -756,6 +756,86 @@ RuntimeConfig romForkConfig() {
     return config;
 }
 
+void checkForkWithTlsDestructors() {
+    auto config = romForkConfig();
+    config.tid = config.pid;
+    config.trace_path = test::tracePath("10f_fork_tls_dtors.log");
+    auto created = RuntimeInstance::create(config);
+    CHECK_RESULT(created);
+    if (!created.ok()) return;
+    auto& parent = *created.value();
+    auto libc = parent.loadLibrary(std::string(DUCKEMU_ROM_BOOTSTRAP) + "/libc.so");
+    CHECK_RESULT(libc);
+    if (!libc.ok()) return;
+    auto library = parent.loadLibrary(std::string(DUCKEMU_SO_DIR) + "/libev.so");
+    CHECK_RESULT(library);
+    if (!library.ok()) return;
+    auto entry = parent.lookupSymbol(library.value(), "tls_fork_checks");
+    CHECK_RESULT(entry);
+    if (!entry.ok()) return;
+    const char* names[] = {"pthread_create", "pthread_join", "fork", "dlopen", "dlsym", "dlclose",
+                           "__cxa_thread_atexit_impl"};
+    std::array<uint64_t, 8> args{};
+    for (size_t i = 0; i < std::size(names); ++i) {
+        auto function = parent.lookupSymbol(names[i]);
+        CHECK_RESULT(function);
+        if (!function.ok()) return;
+        args[i] = function.value().value();
+    }
+    auto call = parent.callFunction(entry.value(), args);
+    CHECK_RESULT(call);
+    if (!call.ok()) return;
+    CHECK(!call.value().exit_code.has_value());
+    // The inner thread appends 5. The outer thread's two pending dtors
+    // retain the DSO until they append 2, 1, followed by the ELF fini (3).
+    CHECK_EQ(call.value().return_value >> 32, 5);
+    CHECK_EQ(static_cast<uint32_t>(call.value().return_value), 5213);
+    CHECK(!parent.lookupSymbol("tls_get").ok());
+
+    const auto children = parent.processes();
+    CHECK_EQ(children.size(), 1u);
+    if (children.size() != 1) return;
+    const auto& child = children.front();
+    CHECK(child.reaped && child.error.empty() && child.state == "exited");
+    CHECK_EQ(child.status, 47 << 8);
+    CHECK_EQ(child.retained_images, 0u);
+    CHECK_EQ(child.joinable_workers, 0u);
+    CHECK_EQ(child.trace_paths.size(), 1u);
+    if (child.trace_paths.size() != 1) return;
+    auto trace = readTrace(config.trace_path);
+    auto child_trace = readTrace(child.trace_paths.front());
+    CHECK_RESULT(trace);
+    CHECK_RESULT(child_trace);
+    if (!trace.ok() || !child_trace.ok()) return;
+    std::vector<uint32_t> added, removed;
+    uint64_t dso = 0;
+    uint32_t caller = 0;
+    for (const auto& event : trace.value()) {
+        if (event.name == "clone" && !(event.args[0] & 0x10100) && event.result == child.pid) {
+            CHECK_EQ(added.size(), 3u);
+            CHECK(removed.empty());
+            caller = event.tid;
+        }
+        if (event.name != "__loader_add_thread_local_dtor" && event.name != "__loader_remove_thread_local_dtor")
+            continue;
+        if (!dso) dso = event.args[0];
+        CHECK(dso != 0 && dso == event.args[0]);
+        (event.name == "__loader_add_thread_local_dtor" ? added : removed).push_back(event.tid);
+    }
+    CHECK_EQ(added.size(), 3u);
+    if (added.size() == 3) {
+        CHECK(added[0] == added[1] && added[0] != added[2]);
+        CHECK_EQ(caller, added[2]);
+        CHECK(std::vector<uint32_t>(added.rbegin(), added.rend()) == removed);
+    }
+    CHECK_EQ(std::count_if(child_trace.value().begin(), child_trace.value().end(), [](const auto& event) {
+        return event.name == "exit_group" && event.args[0] == 47;
+    }), 1);
+    CHECK(std::none_of(child_trace.value().begin(), child_trace.value().end(), [](const auto& event) {
+        return event.name == "__loader_remove_thread_local_dtor" || event.name == "__loader_dlclose";
+    }));
+}
+
 void checkForkChildTls() {
     auto config = romForkConfig();
     config.trace_path = test::tracePath("10f_fork_child_tls.log");
@@ -1419,6 +1499,29 @@ void checkDispositions(RuntimeInstance& instance, GuestVA raw, GuestVA data) {
     CHECK_EQ(change(28, slot, 0), 0); // SIG_DFL ignores WINCH.
     CHECK_EQ(change(12, slot, 0), 0); // SIG_DFL does not ignore USR2.
     checkPending(1U << 11);
+
+    // Blocked signals queue even under SIG_IGN (USR1) or a default-ignore
+    // disposition (WINCH). Reblocking must not resurrect either queue.
+    for (auto number : {10u, 28u}) {
+        CHECK_EQ(syscall({129, pid, number}), 0);
+        CHECK_EQ(syscall({130, tid, number}), 0);
+    }
+    checkPending(signals);
+    constexpr uint64_t winch = 1U << 27;
+    CHECK_RESULT(instance.writeMemory(data, &winch, sizeof(winch)));
+    CHECK_EQ(syscall({135, 1, slot, 0, 8}), 0); // SIG_UNBLOCK
+    CHECK_EQ(syscall({135, 0, slot, 0, 8}), 0); // SIG_BLOCK
+    checkPending(signals & ~winch); // USR1 is still blocked and pending.
+
+    // SIG_SETMASK takes effect even if copying the old mask out fails.
+    const uint64_t without_usr1 = wait_args[0] & ~(uint64_t{1} << 9);
+    CHECK_RESULT(instance.writeMemory(data, &without_usr1, sizeof(without_usr1)));
+    CHECK_EQ(mask(slot, 1), -14);
+    CHECK_EQ(mask(slot + 64, slot), 0);
+    CHECK_RESULT(instance.readMemory(data, &blocked, sizeof(blocked)));
+    CHECK_EQ(blocked, without_usr1);
+    checkPending(1U << 11); // Both USR2 entries must remain available below.
+
     auto unreadable = instance.mapMemory(kGuestPageSize, PermWrite, "signal-input-write-only");
     CHECK_RESULT(unreadable);
     if (unreadable.ok()) {
@@ -1717,7 +1820,10 @@ int main(int argc, char** argv) {
     checkWipeOnFork();
     checkForkSharedFile();
     checkForkModuleLayout();
-    if (!source_only) checkForkChildTls();
+    if (!source_only) {
+        checkForkChildTls();
+        checkForkWithTlsDestructors();
+    }
     checkForkRejectedState();
     checkForkBlockingPipe();
     checkNonblockingPipe(false);

@@ -71,6 +71,15 @@ struct Module
 	// Generation in which this module was registered. A dynamic TLSDESC
 	// descriptor carries it so the resolver can detect an outdated DTV.
 	uint64_t tls_first_generation = 0;
+	// TLSDESC arguments belong to the requesting module, which may have
+	// no PT_TLS of its own. Only the last page can have free slots.
+	std::vector<GuestVA> tlsdesc_pages;
+	uint64_t tlsdesc_used = 0;
+
+	// A thread-local destructor holds its local load group. Store guest
+	// DSO addresses and registry handles so a fork owns independent counts.
+	uint64_t local_group_root = 0;
+	std::unordered_map<uint64_t, uint64_t> tls_dtors;
 
 	GuestVA init_function;
 	GuestVA init_array;

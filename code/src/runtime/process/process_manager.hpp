@@ -72,6 +72,7 @@ class ProcessManager
 	int64_t wait(threads::RuntimeThread &thread, const threads::WaitRequest &request);
 	int64_t suspend(threads::RuntimeThread &thread, uint64_t signal_mask);
 	int64_t signalAction(uint32_t signal, const threads::SignalAction *action, threads::SignalAction &previous);
+	[[nodiscard]] bool ignoresSignal(uint32_t signal) const;
 	[[nodiscard]] threads::SignalAction signalActionForDelivery(uint32_t signal);
 	int64_t ptrace(threads::RuntimeThread &thread, const threads::PtraceRequest &request);
 	[[nodiscard]] std::vector<RuntimeInstance::ProcessInfo> snapshot() const;

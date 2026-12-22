@@ -39,6 +39,57 @@ uint64_t call(RuntimeInstance &instance,
 	return result.value();
 }
 
+void checkFieldAccess(RuntimeInstance &instance, std::vector<observer::JniEvent> &events)
+{
+	using enum observer::JniEventKind;
+	constexpr auto integer = "java/lang/Integer";
+	constexpr auto throwable = "java/lang/Throwable";
+	constexpr auto type = "Ljava/lang/Class;";
+	constexpr auto text = "Ljava/lang/String;";
+	struct Expected
+	{
+		observer::JniEventKind kind;
+		const char *operation;
+		const char *reason;
+		const char *owner;
+		const char *name;
+		const char *signature;
+	};
+	constexpr Expected expected[] = {
+		{ MissingClass, "GetStaticFieldID", "null-class", "", "TYPE", type },
+		{ MissingField, "GetStaticObjectField", "null-field-id", "", "", "" },
+		{ MissingClass, "GetStaticFieldID", "invalid-class", "", "TYPE", type },
+		{ MissingClass, "GetStaticFieldID", "invalid-reference", "", "TYPE", type },
+		{ MissingField, "GetStaticObjectField", "invalid-reference", "", "TYPE", type },
+		{ MissingField, "GetStaticFieldID", "invalid-name", integer, "", type },
+		{ MissingField, "GetStaticFieldID", "invalid-signature", integer, "TYPE", "" },
+		{ MissingField, "GetStaticFieldID", "field-not-found", integer, "absent", "I" },
+		{ MissingField, "GetStaticObjectField", "null-class", "", "TYPE", type },
+		{ MissingField, "GetStaticObjectField", "null-field-id", integer, "", "" },
+		{ MissingField, "GetStaticObjectField", "invalid-field-id", integer, "", "" },
+		{ MissingField, "GetStaticObjectField", "static-mismatch", throwable, "detailMessage", text },
+		{ MissingField, "GetStaticObjectField", "type-mismatch", kFixtureClass, "onLoadVersion", "I" },
+		{ MissingField, "GetStaticObjectField", "class-mismatch", kFixtureClass, "TYPE", type },
+		{ MissingField, "GetObjectField", "null-receiver", "", "detailMessage", text },
+		{ MissingField, "SetStaticIntField", "type-mismatch", integer, "TYPE", type },
+	};
+	events.clear();
+	const auto refs = instance.javaUsage().local_refs;
+	CHECK_EQ(call(instance, "checkFieldAccess", "()I"), 1);
+	CHECK_EQ(instance.javaUsage().local_refs, refs);
+	CHECK_EQ(events.size(), std::size(expected));
+	for (size_t i = 0; i < events.size() && i < std::size(expected); ++i)
+	{
+		const auto &actual = events[i];
+		CHECK_EQ(actual.kind, expected[i].kind);
+		CHECK_TEXT(std::string(jni::jniSlotName(actual.slot)), expected[i].operation);
+		CHECK_TEXT(actual.reason, expected[i].reason);
+		CHECK_TEXT(actual.class_descriptor, expected[i].owner);
+		CHECK_TEXT(actual.name, expected[i].name);
+		CHECK_TEXT(actual.signature, expected[i].signature);
+	}
+}
+
 } // namespace
 
 int main()
@@ -114,6 +165,8 @@ int main()
 	CHECK(saw_missing_class);
 	CHECK(saw_missing_method);
 	CHECK_EQ(events.size(), 2);
+
+	checkFieldAccess(instance, events);
 
 	// A repeated registration does not increase the count. Rejected entries
 	// each emit one diagnostic and preserve the previous binding.

@@ -224,6 +224,44 @@ static jint find_missing_method(JNIEnv *env, jclass klass)
 	return method == 0 ? 1 : 0;
 }
 
+// Invalid inputs exercise the emulator's diagnostics only. Keep them out
+// of JNI_OnLoad so other fixture users still start without diagnostics.
+static jint check_field_access(JNIEnv *env, jclass klass)
+{
+	jclass integer = (*env)->FindClass(env, "java/lang/Integer");
+	jclass mirror = (*env)->FindClass(env, "java/lang/Class");
+	jclass throwable = (*env)->FindClass(env, "java/lang/Throwable");
+	if (!integer || !mirror || !throwable) return 0;
+	const char *signature = "Ljava/lang/Class;";
+	jfieldID type = (*env)->GetStaticFieldID(env, integer, "TYPE", signature);
+	jfieldID version = (*env)->GetStaticFieldID(env, klass, "onLoadVersion", "I");
+	jfieldID message = (*env)->GetFieldID(env, throwable, "detailMessage", "Ljava/lang/String;");
+	if (!type || !version || !message) return 0;
+	jobject before = (*env)->GetStaticObjectField(env, integer, type);
+	if (!before || !(*env)->IsInstanceOf(env, before, mirror)) return 0;
+
+	jstring text = (*env)->NewStringUTF(env, "not a class");
+	if (!text || (*env)->GetStaticFieldID(env, 0, "TYPE", signature) ||
+		(*env)->GetStaticObjectField(env, 0, 0) ||
+		(*env)->GetStaticFieldID(env, (jclass)text, "TYPE", signature)) return 0;
+	(*env)->DeleteLocalRef(env, text);
+	if ((*env)->GetStaticFieldID(env, (jclass)text, "TYPE", signature) ||
+		(*env)->GetStaticObjectField(env, (jclass)text, type) ||
+		(*env)->GetStaticFieldID(env, integer, 0, signature) ||
+		(*env)->GetStaticFieldID(env, integer, "TYPE", 0) ||
+		(*env)->GetStaticFieldID(env, integer, "absent", "I") ||
+		(*env)->GetStaticObjectField(env, 0, type) ||
+		(*env)->GetStaticObjectField(env, integer, 0) ||
+		(*env)->GetStaticObjectField(env, integer, (jfieldID)1) ||
+		(*env)->GetStaticObjectField(env, throwable, message) ||
+		(*env)->GetStaticObjectField(env, klass, version) ||
+		(*env)->GetStaticObjectField(env, klass, type) ||
+		(*env)->GetObjectField(env, 0, message)) return 0;
+	(*env)->SetStaticIntField(env, integer, type, 1);
+	jobject after = (*env)->GetStaticObjectField(env, integer, type);
+	return !(*env)->ExceptionCheck(env) && (*env)->IsSameObject(env, before, after);
+}
+
 static jint find_declared(JNIEnv *env, jclass klass)
 {
 	(void)klass;
@@ -382,6 +420,7 @@ static const JNINativeMethod kMethods[] = {
 	{ "callNative", "()I", (void *)call_native },
 	{ "findMissing", "()I", (void *)find_missing },
 	{ "findMissingMethod", "()I", (void *)find_missing_method },
+	{ "checkFieldAccess", "()I", (void *)check_field_access },
 	{ "findDeclared", "()I", (void *)find_declared },
 	{ "makeString", "()Ljava/lang/String;", (void *)make_string },
 	{ "stringLength", "()I", (void *)string_length },

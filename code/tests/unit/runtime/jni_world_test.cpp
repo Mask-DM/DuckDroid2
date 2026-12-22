@@ -267,7 +267,18 @@ void checkDexDeclarations()
 	if (!child || !base) return;
 	auto missing = world.resolveClass("org/duckdroid/fixture/Missing");
 	CHECK(missing.ok() && !missing.value());
-	CHECK(!world.findArrayClass("[Lorg/duckdroid/fixture/Missing;").ok());
+	std::string_view missing_component;
+	CHECK(!world.findArrayClass("[Lorg/duckdroid/fixture/Missing;", 0, &missing_component).ok());
+	CHECK(missing_component == "org/duckdroid/fixture/Missing");
+	for (const char *descriptor : { "[L[B;", "[Lbad;tail;", "[L/foo;", "[Lfoo/;", "[Lfoo//Bar;", "[La.b;" })
+	{
+		missing_component = "previous";
+		CHECK(!world.findArrayClass(descriptor, 0, &missing_component).ok());
+		CHECK(missing_component.empty());
+	}
+	CHECK_RESULT(world.findArrayClass("[B"));
+	CHECK(!world.findArrayClass("[L[B;", 0, &missing_component).ok());
+	CHECK(missing_component.empty());
 	CHECK(!world.findArrayClass(std::string(256, '[') + "I").ok());
 
 	const auto hash = world.findMethod(child, "hash", "([BI)J", true);

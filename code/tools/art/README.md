@@ -226,8 +226,8 @@ build/duckemu_worker --init-so --app org.duckdroid.art --library "$LIBRARY" \
 
 Expect `jni_diagnostics=0`, `art_starts=1` and `art_requests=22`.
 Using `probe.dex` alone here fails at `FindClass` for `org/duckdroid/fixture/DexBase`.
-Using `libjni_art_fixture.so` with `probe.dex` deliberately triggers three
-registration diagnostics and fails strict validation.
+Using `libjni_art_fixture.so` with `probe.dex` deliberately triggers two class
+lookup diagnostics and three registration diagnostics and fails strict validation.
 
 ### Register framework JNI on x86_64
 
@@ -341,7 +341,11 @@ The fixture also checks primitive arrays across chunk boundaries, shared
 references, arrays retained by a map, final writeback and exceptional returns.
 It calls methods on Class mirrors and checks a cyclic Object[], an int[][] with a
 shared row and a Probe[] modified before an exception.
-Its three deliberately invalid registrations must produce three diagnostics.
+The fixture expects five diagnostics. Three come from deliberately invalid
+registrations. Two come from `FindClass` lookups for an absent class and
+its array. Each lookup must leave a `ClassNotFoundException` pending.
+After `ExceptionClear`, the saved exception reference must still return
+the dotted component name from `getMessage()`.
 The default SO is `so-runtime/libjni_art_fixture.so` beside the test executable.
 Use `--fixture FILE` before the optional `--art-on-demand` to select a relocated
 copy. Rebuild the helper DEX, probe DEX or signed probe APK, and native

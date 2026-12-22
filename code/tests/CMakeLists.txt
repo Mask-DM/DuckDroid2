@@ -136,11 +136,11 @@ add_custom_command(
             -fno-stack-protector
             -Wl,-soname,libtlsdtv.so "${DUCKEMU_SO_SOURCE_DIR}/libtlsdtv.c"
             -o "${DUCKEMU_SO_BUILD_DIR}/libtlsdtv.so"
-    DEPENDS "${DUCKEMU_SO_SOURCE_DIR}/libtlsdtv.c"
+            -Wl,--no-as-needed "${libc_so}" "${dl_so}"
+    DEPENDS "${DUCKEMU_SO_SOURCE_DIR}/libtlsdtv.c" "${libc_so}" "${dl_so}"
     COMMENT "Building guest .so libtlsdtv.so (dynamic TLS/DTV)")
 
-# The same source with DT_NEEDED libc.so, so it can be loaded before libc in
-# one graph and receive a static TLS slot.
+# The static scenario loads the fixture and libc in the same initial graph.
 add_custom_command(
     OUTPUT "${DUCKEMU_SO_BUILD_DIR}/libtlsdtv_static.so"
     COMMAND ${DUCKEMU_CLANG_EXECUTABLE} ${DUCKEMU_GUEST_SO_FLAGS}
@@ -306,8 +306,18 @@ add_custom_command(
             "${DUCKEMU_SO_BUILD_DIR}/libdev.so"
             "${DUCKEMU_SO_BUILD_DIR}/libvfsraw.so")
 
+# A misaligned __cfi_check is rejected after the TLS module has been mapped.
+add_custom_command(
+    OUTPUT "${DUCKEMU_SO_RUNTIME_DIR}/libtls_bad_cfi.so"
+    COMMAND ${DUCKEMU_CLANG_EXECUTABLE} ${DUCKEMU_GUEST_SO_FLAGS}
+            -Wl,-soname,libtls_bad_cfi.so,--defsym=__cfi_check=tls_get+1
+            "${DUCKEMU_SO_SOURCE_DIR}/libtls.c" -o "${DUCKEMU_SO_RUNTIME_DIR}/libtls_bad_cfi.so"
+    DEPENDS "${DUCKEMU_SO_SOURCE_DIR}/libtls.c"
+    VERBATIM)
+
 add_custom_target(guest_so ALL
-    DEPENDS "${DUCKEMU_SO_RUNTIME_DIR}/liba.so"
+    DEPENDS "${DUCKEMU_SO_RUNTIME_DIR}/libtls_bad_cfi.so"
+            "${DUCKEMU_SO_RUNTIME_DIR}/liba.so"
             "${DUCKEMU_SO_RUNTIME_DIR}/libb.so"
             "${DUCKEMU_SO_RUNTIME_DIR}/libmissing.so"
             "${DUCKEMU_SO_RUNTIME_DIR}/libtls.so"

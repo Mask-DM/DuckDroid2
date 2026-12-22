@@ -345,8 +345,8 @@ int main(int argc, char **argv)
 			static_cast<unsigned long long>(after.imported_classes), static_cast<unsigned long long>(after.imported_objects));
 	}
 
-	// The standalone fixture rejects three invalid registrations deliberately.
-	CHECK_EQ(diagnostics.load(), context_so ? 0U : 3U);
+	// The standalone fixture deliberately misses two classes and rejects three registrations.
+	CHECK_EQ(diagnostics.load(), context_so ? 0U : 5U);
 	if (!context_so && worker.value()->nativeBridgeEnabled())
 	{
 		// Rejected ABIs must not consume the last slot needed by the sibling.
@@ -454,7 +454,7 @@ int main(int argc, char **argv)
 			static_cast<unsigned long long>(retained.peak_imported_objects),
 			static_cast<unsigned long long>(retained.released_objects));
 	}
-	CHECK_EQ(diagnostics.load(), context_so ? 0U : 3U);
+	CHECK_EQ(diagnostics.load(), context_so ? 0U : 5U);
 	if (installed_loaders)
 	{
 		const auto usage = instance.javaUsage();

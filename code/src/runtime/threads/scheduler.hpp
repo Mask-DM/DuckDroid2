@@ -196,6 +196,7 @@ class ThreadScheduler final : public ThreadSystem
 	int64_t waitProcess(RuntimeThread &thread, const WaitRequest &request) override;
 	int64_t suspendProcess(RuntimeThread &thread, uint64_t signal_mask) override;
 	int64_t signalAction(uint32_t signal, const SignalAction *action, SignalAction &previous) override;
+	void setSignalMask(RuntimeThread &thread, uint64_t mask) override;
 	[[nodiscard]] uint64_t pendingSignalMask(const RuntimeThread &thread) const override;
 	int64_t waitSignal(RuntimeThread &thread, uint64_t signal_mask, GuestVA info,
 		std::optional<uint64_t> timeout_us) override;

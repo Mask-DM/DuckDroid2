@@ -131,6 +131,7 @@ Result<void> installFixtureEnvironment(runtime::jni::JavaWorld &world)
 		{ "callNative", "()I" },
 		{ "findMissing", "()I" },
 		{ "findMissingMethod", "()I" },
+		{ "checkFieldAccess", "()I" },
 		{ "findDeclared", "()I" },
 		{ "makeString", "()Ljava/lang/String;" },
 		{ "stringLength", "()I" },

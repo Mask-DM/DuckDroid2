@@ -70,7 +70,8 @@ class ModuleLoader
 	// Ordinary dlopen inherits the namespace of the calling module.
 	[[nodiscard]] Result<uint64_t> loadByName(std::string_view name, const Module *caller,
 		const DlOpenOptions &options = {}, observer::LoadTrace *trace = nullptr);
-	// Plan against the remaining roots before consuming a final reference.
+	[[nodiscard]] Module &localGroupRoot(Module &owner) const;
+	// Plan against the roots remaining after the caller releases its reference.
 	// Callers keep the module graph stable while running all destructors.
 	[[nodiscard]] std::vector<Module *> unloadOrder(Module &closing) const;
 	[[nodiscard]] Result<void> unmapModule(const Module &module);
@@ -170,19 +171,20 @@ class ModuleLoader
 	{
 		std::string_view name;
 		LookupKind kind;
+		uint64_t local_group_root = 0;
 	};
 	[[nodiscard]] NamespaceSelection namespaceForCaller(const Module *caller) const;
 	enum class PathOrigin { Guest, HostPreload };
 	[[nodiscard]] std::string canonicalPath(const std::string &path) const;
 	[[nodiscard]] Result<uint64_t> loadResolvedPath(const std::string &path, std::string_view namespace_name,
 		const DlOpenOptions &options, std::string guest_path, observer::LoadTrace *trace,
-		PathOrigin origin = PathOrigin::Guest);
+		PathOrigin origin = PathOrigin::Guest, uint64_t local_group_root = 0);
 	[[nodiscard]] Result<uint64_t> loadInNamespace(std::string_view name, NamespaceSelection selection,
 		const DlOpenOptions &options, observer::LoadTrace *trace);
 	[[nodiscard]] Result<Module *> loadImage(const std::string &path, ElfImage image,
 		vfs::LibraryFile file, const MappedFileSlice &mapping,
 		std::string_view namespace_name, const DlOpenOptions &options, std::string guest_path,
-		observer::LoadTrace *trace);
+		observer::LoadTrace *trace, uint64_t local_group_root);
 	[[nodiscard]] Result<Module *> loadVirtual(std::string_view soname);
 	[[nodiscard]] Result<void> mapSegments(Module &module, const ElfImage &image, const MappedFileSlice &mapping);
 	Result<void> unmapSegments(const Module &module);
@@ -205,7 +207,6 @@ class ModuleLoader
 	std::vector<IfuncFixup> ifunc_fixups_;
 	RelocApplier relocations_;
 	TlsLayout tls_layout_;
-	uint32_t next_tls_module_id_ = 1;
 	bool static_tls_finished_ = false;
 	TlsTemplateSink tls_sink_;
 	BionicGlobals *globals_ = nullptr;

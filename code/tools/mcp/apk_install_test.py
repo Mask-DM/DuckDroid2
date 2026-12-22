@@ -205,7 +205,18 @@ def metadata_exchange(scenario):
                 exchanges.append((request, replacement if operation == fault else reply))
                 if operation == last:
                     break
-    elif scenario != "missing":
+    elif scenario == "missing":
+        # Only the final JNI lookup miss constructs a pending exception.
+        error = "java/lang/ClassNotFoundException"
+        ctor = "(Ljava/lang/String;)V"
+        message = owner.replace("/", ".").encode("utf-16-be").hex()
+        exchanges.extend([(f"class\t{error}", "ok\tjava/lang/ReflectiveOperationException"),
+                          ("class\tjava/lang/ReflectiveOperationException", "ok\tjava/lang/Exception"),
+                          ("class\tjava/lang/Exception", "ok\tjava/lang/Throwable"),
+                          ("class\tjava/lang/Throwable", "ok\tjava/lang/Object"),
+                          (f"instance-method\t{error}\t<init>\t{ctor}", "ok"),
+                          (f"construct\t{error}\t{ctor}\tstring:{message}", f"ok\tobject:1:{error}")])
+    else:
         replies = {"registered": "ok\tstatic", "wrong-kind": "ok\tinstance",
                    "no-declaration": "missing", "fault": "error\tmetadata unavailable"}
         exchanges.extend([(f"method\t{owner}\tadd\t(II)I", "unsupported"),

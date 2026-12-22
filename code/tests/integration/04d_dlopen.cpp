@@ -349,8 +349,8 @@ void testLibraryLifetime()
 	CHECK_EQ(release(main), -1);
 	expectError();
 
-	// No DTV reclamation yet. A refused final close must leave the caller's
-	// original reference intact, including across a successful NOLOAD pair.
+	// Without libc the startup TLS layout is still static. A refused final
+	// close must leave the original reference intact across a NOLOAD pair.
 	const auto tls = load("libtls.so", now);
 	CHECK(tls != 0);
 	if (!tls) return;
@@ -410,6 +410,100 @@ void testDependencyLifetime(bool relocation_only)
 	CHECK(!instance.moduleRange(provider).ok());
 }
 
+void testTlsDestructors(RuntimeInstance &instance, uint64_t caller, uint64_t liba = 0, bool liba_first = false)
+{
+	const auto create = instance.lookupSymbol("pthread_create");
+	const auto join = instance.lookupSymbol("pthread_join");
+	const auto register_dtor = instance.lookupSymbol("__cxa_thread_atexit_impl");
+	const auto checks = instance.lookupSymbol(caller, "tls_destructor_checks");
+	CHECK_RESULT(create);
+	CHECK_RESULT(join);
+	CHECK_RESULT(register_dtor);
+	CHECK_RESULT(checks);
+	if (!create.ok() || !join.ok() || !register_dtor.ok() || !checks.ok()) return;
+	const auto result = instance.callFunction(checks.value(),
+		{ create.value().value(), join.value().value(), register_dtor.value().value(), liba, liba_first });
+	CHECK_RESULT(result);
+	if (result.ok()) CHECK_EQ(result.value().return_value, 0u);
+}
+
+void testTlsLoadGroups(RuntimeInstance &instance, uint64_t libdl)
+{
+	const auto open = instance.lookupSymbol(libdl, "dlopen");
+	const auto close = instance.lookupSymbol(libdl, "dlclose");
+	CHECK_RESULT(open);
+	CHECK_RESULT(close);
+	if (!open.ok() || !close.ok()) return;
+	test::VfsProbe probe(instance);
+	if (!probe.initialize()) return;
+	constexpr uint64_t now = 2, no_load = now | 4;
+	const auto load = [&](const char *name, uint64_t flags) {
+		return test::callGuest(instance, open.value(), { probe.writePath(name), flags });
+	};
+	// The first root to bring in libb owns its destructor reference. A
+	// later root that reuses libb must remain independently unloadable.
+	for (bool liba_first : { true, false })
+	{
+		const auto first = load(liba_first ? "liba.so" : "libdlcaller.so", now);
+		const auto second = load(liba_first ? "libdlcaller.so" : "liba.so", now);
+		const auto libb = load("libb.so", no_load);
+		CHECK(first && second && libb);
+		if (!first || !second || !libb) return;
+		CHECK_EQ(test::callGuest(instance, close.value(), { libb }), 0u);
+		const auto liba = liba_first ? first : second;
+		const auto caller = liba_first ? second : first;
+		testTlsDestructors(instance, caller, liba, liba_first);
+		CHECK(!instance.moduleRange(liba).ok());
+		CHECK_RESULT(instance.moduleRange(libb));
+		CHECK_EQ(test::callGuest(instance, close.value(), { caller }), 0u);
+		CHECK(!instance.moduleRange(caller).ok());
+		CHECK(!instance.moduleRange(libb).ok());
+	}
+}
+
+void testFailedCfiPublication(bool guest)
+{
+	RuntimeConfig config;
+	config.library_search_paths = { DUCKEMU_ROM_BOOTSTRAP, DUCKEMU_ROM_LIB64, DUCKEMU_SO_DIR };
+	auto created = RuntimeInstance::create(config);
+	CHECK_RESULT(created);
+	if (!created.ok()) return;
+	auto &instance = *created.value();
+	auto libc = instance.loadLibrary(std::string(DUCKEMU_ROM_BOOTSTRAP) + "/libc.so");
+	CHECK_RESULT(libc);
+	if (!libc.ok()) return;
+	auto libdl = instance.loadLibrary(std::string(DUCKEMU_ROM_BOOTSTRAP) + "/libdl.so");
+	CHECK_RESULT(libdl);
+	if (!libdl.ok()) return;
+	constexpr char name[] = "libtls_bad_cfi.so";
+	if (guest)
+	{
+		const auto open = instance.lookupSymbol(libdl.value(), "dlopen");
+		CHECK_RESULT(open);
+		test::VfsProbe probe(instance);
+		if (!open.ok() || !probe.initialize()) return;
+		auto result = instance.callFunction(open.value(), { probe.writePath(name), 2 });
+		CHECK(!result.ok());
+		if (!result.ok())
+		{
+			CHECK_EQ(result.error().code, ErrorCode::EmulationFault);
+			CHECK(result.error().message.find("invalid __cfi_check") != std::string::npos);
+		}
+	}
+	else
+	{
+		auto result = instance.loadLibrary(soPath(name));
+		CHECK(!result.ok());
+		if (!result.ok())
+		{
+			CHECK_EQ(result.error().code, ErrorCode::InvalidArgument);
+			CHECK(result.error().message.find("invalid __cfi_check") != std::string::npos);
+		}
+	}
+	CHECK(!instance.takesCalls());
+	CHECK(!instance.loadLibrary(soPath("libplug.so")).ok());
+}
+
 void testHandleDependencyLookup(bool source_only)
 {
 	RuntimeConfig config;
@@ -433,6 +527,7 @@ void testHandleDependencyLookup(bool source_only)
 	const auto initial_size = instance.lookupSymbol(libdl.value(), "__cfi_shadow_size");
 	CHECK_RESULT(initial_size);
 	if (initial_size.ok()) CHECK_EQ(call(instance, initial_size.value()), 0U);
+	if (!source_only) testTlsLoadGroups(instance, libdl.value());
 	auto caller = instance.loadLibrary(soPath("libdlcaller.so"));
 	CHECK_RESULT(caller);
 	if (!caller.ok())
@@ -488,6 +583,7 @@ void testHandleDependencyLookup(bool source_only)
 	{
 		CHECK_EQ(result.value().return_value, 0u);
 	}
+	if (!source_only) testTlsDestructors(instance, caller.value());
 }
 
 void testUnsupportedLinkerEntry(bool nested)
@@ -2131,6 +2227,11 @@ int main(int argc, char** argv)
 	testDependencyLifetime(false);
 	testDependencyLifetime(true);
 	testHandleDependencyLookup(source_only);
+	if (!source_only)
+	{
+		testFailedCfiPublication(false);
+		testFailedCfiPublication(true);
+	}
 	if (!source_only) testNamespaces();
 	return test::finish("04d_dlopen");
 }

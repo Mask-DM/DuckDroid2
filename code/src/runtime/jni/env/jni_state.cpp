@@ -118,6 +118,12 @@ struct FieldSlot
 	ValueKind kind = ValueKind::Object;
 };
 
+const char *invalidFieldReceiver(uint64_t handle, uint64_t receiver, bool expects_class)
+{
+	if (!handle) return expects_class ? "null-class" : "null-receiver";
+	return receiver && expects_class ? "invalid-class" : "invalid-reference";
+}
+
 FieldSlot decodeFieldSlot(uint32_t slot)
 {
 	FieldSlot decoded;
@@ -590,7 +596,8 @@ int64_t JniState::dispatchEnv(uint32_t slot, HostCallArgs &args)
 		// Resolve the component before selecting an array. An ancestor may
 		// already have a same-named array with a different component class.
 		const bool array = name.value().starts_with('[');
-		auto resolved = array ? world_->findArrayClass(name.value(), loader) :
+		std::string_view missing;
+		auto resolved = array ? world_->findArrayClass(name.value(), loader, &missing) :
 			world_->resolveClass(name.value(), loader);
 		if (!resolved.ok() && (!array || resolved.error().code != ErrorCode::NotFound))
 		{
@@ -608,6 +615,22 @@ int64_t JniState::dispatchEnv(uint32_t slot, HostCallArgs &args)
 				reason = name.value().empty() ? "invalid-name" : "unresolved-array";
 			}
 			publishMissing(observer::JniEventKind::MissingClass, name.value(), {}, {}, slot, tid, reason, origin);
+			if (!array) missing = name.value();
+			if (world_->hasManagedCode() && !missing.empty() && !env_slots_.at(thread_key).pending_exception)
+			{
+				auto exception = world_->classLookupException(missing, tid);
+				auto current = env_slots_.find(thread_key);
+				if (exception.ok() && exception.value() && current != env_slots_.end())
+				{
+					auto &pending = current->second.pending_exception;
+					if (!pending) pending = exception.value();
+				}
+				else
+				{
+					publishMissing(observer::JniEventKind::UnsupportedFunction, name.value(), {}, {}, slot,
+						tid, "lookup-exception-failed", origin);
+				}
+			}
 			return 0;
 		}
 		return local(klass);
@@ -813,15 +836,14 @@ int64_t JniState::dispatchEnv(uint32_t slot, HostCallArgs &args)
 		const uint64_t klass = refs_.resolve(thread_key, args.x[1]);
 		auto name = readUtf8(args.x[2]);
 		auto signature = readUtf8(args.x[3]);
-		if (!world_->isClassObject(klass))
+		const bool valid_class = world_->isClassObject(klass);
+		if (!valid_class || !name.ok() || !signature.ok())
 		{
-			publishMissing(observer::JniEventKind::MissingClass, {}, {}, {}, slot, tid);
-			return 0;
-		}
-		if (!name.ok() || !signature.ok())
-		{
-			publishMissing(observer::JniEventKind::MissingField,
-				std::string(world_->descriptorOfClass(klass)), {}, {}, slot, tid, {}, world_->definingLoader(klass));
+			const char *reason = !valid_class ? invalidFieldReceiver(args.x[1], klass, true) :
+				!name.ok() ? "invalid-name" : "invalid-signature";
+			publishMissing(valid_class ? observer::JniEventKind::MissingField : observer::JniEventKind::MissingClass,
+				std::string(world_->descriptorOfClass(klass)), name.ok() ? name.value() : "",
+				signature.ok() ? signature.value() : "", slot, tid, reason, world_->definingLoader(klass));
 			return 0;
 		}
 		auto resolved = world_->resolveField(klass, name.value(), signature.value(), is_static);
@@ -832,8 +854,8 @@ int64_t JniState::dispatchEnv(uint32_t slot, HostCallArgs &args)
 		const uint64_t field = resolved.value();
 		if (field == 0)
 		{
-			publishMissing(observer::JniEventKind::MissingField,
-				std::string(world_->descriptorOfClass(klass)), name.value(), signature.value(), slot, tid, {}, world_->definingLoader(klass));
+			publishMissing(observer::JniEventKind::MissingField, std::string(world_->descriptorOfClass(klass)),
+				name.value(), signature.value(), slot, tid, "field-not-found", world_->definingLoader(klass));
 			return 0;
 		}
 		return static_cast<int64_t>(field);
@@ -1294,12 +1316,20 @@ int64_t JniState::accessField(uint32_t slot, HostCallArgs &args)
 	const FieldRecord *record = world_->field(args.x[2]);
 	const uint64_t receiver = refs_.resolve(args.thread_pointer, args.x[1]);
 	const uint64_t target_class = decoded.is_static ? receiver : world_->classOf(receiver);
-	if (!world_->isClassObject(target_class) || !record || record->is_static != decoded.is_static ||
-		record->kind != decoded.kind || !world_->isAssignableFrom(record->class_object, target_class))
+	// A failed lookup may leave both inputs null. Report the missing ID
+	// on access and the original class error at Get[Static]FieldID.
+	const char *reason = nullptr;
+	if (!record) reason = args.x[2] ? "invalid-field-id" : "null-field-id";
+	else if (!world_->isClassObject(target_class))
+		reason = invalidFieldReceiver(args.x[1], receiver, decoded.is_static);
+	else if (record->is_static != decoded.is_static) reason = "static-mismatch";
+	else if (record->kind != decoded.kind) reason = "type-mismatch";
+	else if (!world_->isAssignableFrom(record->class_object, target_class)) reason = "class-mismatch";
+	if (reason)
 	{
-		publishMissing(observer::JniEventKind::MissingField,
-			target_class == 0 ? std::string{} : std::string(world_->descriptorOfClass(target_class)),
-			{}, {}, slot, args.tid, {}, world_->definingLoader(target_class));
+		publishMissing(observer::JniEventKind::MissingField, std::string(world_->descriptorOfClass(target_class)),
+			record ? record->name : "", record ? record->signature : "",
+			slot, args.tid, reason, world_->definingLoader(target_class));
 		return 0;
 	}
 

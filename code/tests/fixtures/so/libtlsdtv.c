@@ -7,14 +7,15 @@
 // bionic threads through the real libc and can park one while the host loads
 // another TLS module.
 //
-// The same source is built twice: libtlsdtv.so (dynamic; loaded after libc)
-// and libtlsdtv_static.so (DT_NEEDED libc.so; loaded before libc so it gets a
-// static slot). The build difference is only the DT_NEEDED entry.
+// libtlsdtv.so is loaded after libc and declares its own libdl dependency
+// so a device can run the same probe. libtlsdtv_static.so starts with libc
+// in the initial graph and gets a static slot.
 
 #define SYS_FUTEX 98
 #define FUTEX_WAIT 0
 #define FUTEX_WAKE 1
 #define RTLD_NOW 2
+#define RTLD_NOLOAD 4
 #define RTLD_DEFAULT ((void *)0)
 
 extern int pthread_create(unsigned long *thread, const void *attr,
@@ -22,6 +23,8 @@ extern int pthread_create(unsigned long *thread, const void *attr,
 extern int pthread_join(unsigned long thread, void **retval);
 extern void *dlopen(const char *filename, int flags);
 extern void *dlsym(void *handle, const char *symbol);
+extern int dlclose(void *handle);
+extern char *dlerror(void);
 
 __thread int g_dtv_tls = 7;
 
@@ -147,4 +150,100 @@ int finish_gate_worker(volatile int *gate)
 	*gate = 1;
 	futex(gate, FUTEX_WAKE, 1);
 	return pthread_join(g_worker_thread, 0);
+}
+
+// Hand off a borrowed handle while the main thread owns its only reference.
+// The worker stays alive across unloads, so its DTV can contain an old block
+// at the very same module index when it is asked to run again.
+enum reload_phase { STARTING, IDLE, CHECK_TLS, STOP };
+struct reload_gate
+{
+	int phase;
+	void *handle;
+	int (*get)(void);
+	int result;
+};
+
+static void signal_phase(struct reload_gate *gate, int phase)
+{
+	__atomic_store_n(&gate->phase, phase, __ATOMIC_RELEASE);
+	futex(&gate->phase, FUTEX_WAKE, 1);
+}
+
+static int wait_while(struct reload_gate *gate, int phase)
+{
+	int current;
+	while ((current = __atomic_load_n(&gate->phase, __ATOMIC_ACQUIRE)) == phase)
+	{
+		futex(&gate->phase, FUTEX_WAIT, phase);
+	}
+	return current;
+}
+
+static int check_worker_tls(struct reload_gate *gate)
+{
+	// TLSDESC must be the first access on this thread after reload.
+	if (gate->get() != 7) return 5;
+	int *slot = dlsym(gate->handle, "g_tls");
+	if (!slot || *slot != 7) return 6;
+	*slot = 97;
+	if (gate->get() != 97) return 7;
+	return g_dtv_tls == 29 ? 0 : 8;
+}
+
+static void *reload_worker(void *arg)
+{
+	struct reload_gate *gate = arg;
+	g_dtv_tls = 29;
+	signal_phase(gate, IDLE);
+	while (wait_while(gate, IDLE) == CHECK_TLS)
+	{
+		gate->result = check_worker_tls(gate);
+		signal_phase(gate, IDLE);
+	}
+	return 0;
+}
+
+static int check_reload(struct reload_gate *gate)
+{
+	gate->handle = dlopen("libtls.so", RTLD_NOW);
+	if (!gate->handle) return 1;
+	// On this thread, make dlsym do the first stale-DTV lookup instead.
+	int *slot = dlsym(gate->handle, "g_tls");
+	gate->get = (int (*)(void))dlsym(gate->handle, "tls_get");
+	void (*set)(int) = (void (*)(int))dlsym(gate->handle, "tls_set");
+	if (!slot || !gate->get || !set) return 2;
+	if (*slot != 7 || gate->get() != 7) return 3;
+	set(73);
+	if (*slot != 73) return 4;
+	signal_phase(gate, CHECK_TLS);
+	wait_while(gate, CHECK_TLS);
+	if (gate->result) return gate->result;
+	if (*slot != 73 || gate->get() != 73) return 9;
+	if (dlclose(gate->handle) != 0) return 10;
+	dlerror();
+	if (dlopen("libtls.so", RTLD_NOW | RTLD_NOLOAD) || !dlerror()) return 11;
+	return g_dtv_tls == 11 ? 0 : 12;
+}
+
+int dtv_reload_probe(int rounds)
+{
+	if (rounds <= 0 || rounds > 10000) return -1;
+	struct reload_gate gate = { .phase = STARTING };
+	unsigned long worker;
+	g_dtv_tls = 11;
+	if (pthread_create(&worker, 0, reload_worker, &gate) != 0) return -2;
+	wait_while(&gate, STARTING);
+	int result = 0;
+	for (int round = 1; round <= rounds; ++round)
+	{
+		int failure = check_reload(&gate);
+		if (failure)
+		{
+			result = round * 100 + failure;
+			break;
+		}
+	}
+	signal_phase(&gate, STOP);
+	return pthread_join(worker, 0) == 0 ? result : -3;
 }

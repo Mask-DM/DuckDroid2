@@ -26,7 +26,7 @@
 
 | 验收路径 | 范围 |
 |---|---|
-| `aosp15_bionic` | 用同一份源码编译的 ARM64 函数校验线程标识、管道读写、错误码、共享全局区、静态与动态模块记录和放弃模块后的状态。验证使用 bionic 自身的 TLS 段读取和线程指针计算。 |
+| `aosp15_bionic` | 用同一份源码编译的 ARM64 函数校验线程标识、管道读写、错误码、共享全局区、静态与动态模块记录、动态槽位复用与回滚后的状态。验证使用 bionic 自身的 TLS 段读取和线程指针计算。 |
 | `aosp15_exec` | Worker 按 `DT_NEEDED` 加载日志库。ARM64 入口检查 `fstat`、`fstatfs`、`/dev/zero` 跨页读取、写保护、日志传输长度和退出状态。 |
 | `aosp15_constructor_args` | 对照可执行程序入口栈，分别核对启动依赖库和后续 `dlopen` 的 `DT_INIT`、`DT_INIT_ARRAY` 调用顺序、次数和三个参数。 |
 | `aosp15_headless` | ARM64 客体验证位图参数、OpenGL ES 空 TLS 分发、符号作用域及服务调用的参数和失败事件。 |
@@ -259,7 +259,9 @@ AOSP `system/core/rootdir/init.rc` 指定 `/data/resource-cache` 权限为 `0771
 - 每个运行实例独立编号。`0` 为引导作用域。使用安装记录时，基础 APK 为 `1`，显式补充的来源为 `2`。独立 `--app` 只加一个来源时，该来源为 `1`。初始 `FindClass` 使用选定的最外层加载器，注册方法执行期间使用声明类的加载器，返回时恢复原作用域。线程没有活动 Native 调用上下文时使用实例默认值。
 - `JavaWorld::addDexLoader(path, parent)` 注册独立来源并返回 ID，默认父级为引导作用域。`installSupplement` 将新加载器选为默认值。类名和定义加载器共同决定类身份，继承、接口、数组和成员使用对应的类对象。`loadClass` 查已定义类并向父级委托，`findClass` 只查当前来源。普通引导类的 `Class.getClassLoader()` 返回共享的 `BootClassLoader`，基本类型返回 `null`。未登记的加载器接收者不支持类查找。
 - 本地 `Class.forName(String)` 只解析类型，不执行类初始化。显式来源也不会运行 Java 方法体、构造 DEX 对象或提供字段值。需要这些行为时，应使用配套 ART。宿主模型不推断 ART 内部加载器的 ID。
-- `JNIEnv`、局部引用和待处理异常随客体线程隔离。全局引用允许跨线程。嵌套 Native 调用拥有自己的局部引用帧。正常返回时将对象结果提升至调用方，有待处理异常时丢弃返回值。`ThrowNew` 调用对应的异常构造函数，缺实现或构造失败时返回 `JNI_ERR`。`ExceptionDescribe` 记录线程和类型并保留异常，未调用 Java 的 `printStackTrace`。类或成员缺失会产生诊断，当前宿主不会自动构造对应 Java 查找异常。线程退出或分离时释放线程状态。
+- `JNIEnv`、局部引用和待处理异常随客体线程隔离。全局引用允许跨线程。嵌套 Native 调用拥有自己的局部引用帧。正常返回时将对象结果提升至调用方，有待处理异常时丢弃返回值。`ThrowNew` 调用对应的异常构造函数，缺实现或构造失败时返回 `JNI_ERR`。`ExceptionDescribe` 记录线程和类型并保留异常，未调用 Java 的 `printStackTrace`。线程退出或分离时释放线程状态。
+- 接入 ART 时，`FindClass` 最终未找到普通类或对象数组的元素类，会记录缺类诊断。框架调用 ART 的 `ClassNotFoundException(String)` 构造函数，消息为点分隔的类名。`ExceptionOccurred` 返回局部引用，`ExceptionCheck` 可重复查询，`ExceptionClear` 清除待处理状态。异常的堆栈和原因链不保证与设备上的原始查找异常相同。构造函数自身抛出的异常保留为待处理异常。解析构造函数或桥接调用失败时记录 `lookup-exception-failed`。加载器内部探测、仅有本地声明的环境、格式错误的数组描述符和成员查找不自动构造该异常。清除异常不会撤销严格 JNI 诊断。
+- 字段访问诊断保留已解析的名称、签名和操作。查找时区分空类、错误引用和未声明字段。读写时先检查字段 ID，再检查接收者、静态属性、值类型和声明类。可用 [05_jni_env](../code/tests/integration/05_jni_env.cpp) 核对错误分类和正常读取。
 
 ### ART 对象与异常
 
@@ -368,7 +370,7 @@ APK 内嵌库和显式资产还要匹配同一安装索引中的同一条目。�
 
 `dlopen` 和 `android_dlopen_ext` 按 Android 15 的 `dlfcn.h` 检查普通标志位，未知位导致空句柄和可由 `dlerror()` 读取的错误。`RTLD_NOLOAD` 仅复用当前调用方可见且已映射的库。磁盘上存在同名文件不会触发新映射或构造函数。成功的 `RTLD_NOLOAD` 与普通打开一样获得一次客体引用。
 
-普通符号和线程局部存储（TLS）重定位使用 ELF 版本表。未指定版本的查找跳过非默认定义，显式 `dlvsym` 未实现。间接函数（IFUNC）的 `R_AARCH64_ABS64` 延迟回写保留重定位加数。映射、依赖查找或重定位失败时撤销本次增加的模块、待执行队列、映射和 TLS 布局，保留已加载依赖。进入客体代码后的外部副作用不在回滚范围内。
+普通符号和线程局部存储（TLS）重定位使用 ELF 版本表。未指定版本的查找跳过非默认定义，显式 `dlvsym` 未实现。间接函数（IFUNC）的 `R_AARCH64_ABS64` 延迟回写保留重定位加数。映射、依赖查找或重定位失败时撤销本次增加的模块、待执行队列、映射和 TLS 布局，保留已加载依赖。模块图提交后，IFUNC 解析或回写、控制流完整性（CFI）表发布或构造函数执行失败会使运行实例进入故障状态。宿主加载入口保留原错误，客体加载入口以 `EmulationFault` 或 `Timeout` 停止执行。进入客体代码后的外部副作用不在回滚范围内。
 
 配置 `RuntimeConfig.linker_config` 时，`$SDK_VER` 默认使用编译目标 API。所选段启用 `enable.target.sdk.version = true` 后，通过客体文件系统读取可执行文件同目录的 `.version`。文件缺失时沿用默认值，内容须为正整数，读取上限为一页。其他读取错误和非法值中止初始化。`$VNDK_VER` 与 `$VNDK_APEX_VER` 取自 `ro.vndk.version`，例如版本 34 对应 `-34` 与 `v34`，缺失、空值和 `current` 对应空后缀。参见 [04d_dlopen](../code/tests/integration/04d_dlopen.cpp)。
 
@@ -382,11 +384,13 @@ APK 内嵌库和显式资产还要匹配同一安装索引中的同一条目。�
 
 调用方应在关闭前结束对库内代码和数据的访问，注销信号处理函数等回调。框架不扫描其他线程的返回地址或所有客体函数指针。以下边界适用于本实现。
 
-- 如果待卸载模块含有 `PT_TLS` 或本地 Java 环境仍登记了该地址范围的 JNI 方法，关闭请求失败并保留原引用。动态线程向量和线程局部析构函数的回收尚未实现。
+- 启动时分配静态 TLS 的模块不能卸载。静态 TLS、TLS 模块表正忙或该地址范围仍有本地 JNI 注册时，显式关闭若会触发卸载，则返回失败并保留原引用。
+- 动态 TLS 使用 [Android 15 的模块表规则](https://github.com/aosp-mirror/platform_bionic/blob/8d67ca893c1523eb926b9080dbe4e2ffd2a27ba1/linker/linker_tls.cpp#L47-L96)。注销清空槽位，注册时复用空槽并递增代数。框架的 64 个槽位包含静态模块。`dlsym` 和 TLSDESC 检查代数后访问线程的动态线程向量（DTV）。客体 libc 在更新 DTV 或线程退出时回收旧数据块。加载器在卸载或重定位回滚时回收请求模块的 TLSDESC 参数页。
+- bionic 登记线程局部析构函数后，加载器按 DSO 地址计数并保留加载组。最后一个显式句柄关闭后，`RTLD_NOLOAD` 仍可命中。线程退出时客体 libc 逆序调用析构函数，回调返回后才减少引用。最后一个引用释放才允许卸载。`fork` 复制模块引用状态，子进程只恢复调用线程。其他线程登记的引用可能导致子进程延长驻留。
 - 在客体加载、符号解析或 `dl_iterate_phdr` 回调中允许仅减少引用的关闭，拒绝触发卸载的请求。析构期间拒绝嵌套打开和关闭。
-- 析构开始后若客体执行失败、出现新的悬空 JNI 绑定风险或解除映射失败，实例进入故障状态。不会重试已执行的析构。这里的卸载仅覆盖客体显式关闭，不包含进程退出时遍历全部析构函数或由虚拟机调用 `JNI_OnUnload`。
+- 析构开始后若客体执行失败、出现新的悬空 JNI 绑定风险或解除映射失败，实例进入故障状态。不会重试已执行的析构。这里的卸载覆盖客体显式关闭和最后一个线程局部析构引用的释放，不包含进程退出时遍历全部析构函数或由虚拟机调用 `JNI_OnUnload`。
 
-使用 `ctest --test-dir build -R '^(04d_dlopen|aosp15_loader|elf_image_test|jni_world_test)$' --output-on-failure` 检查[动态库生命周期](../code/tests/integration/04d_dlopen.cpp)、ELF 元数据和本地 JNI 地址范围。
+使用 `ctest --test-dir build -R '^(04d_dlopen|04n_tls_dtv|10f_process_signals|aosp15_bionic|aosp15_loader|elf_image_test|jni_world_test)$' --output-on-failure` 检查[动态库生命周期](../code/tests/integration/04d_dlopen.cpp)、[跨线程重载](../code/tests/integration/04n_tls_dtv.cpp)、进程复制、ELF 元数据和本地 JNI 地址范围。
 
 ## Android 15 应用堆上限
 
@@ -522,7 +526,7 @@ instance.removeAndroidLogListener(id);
 
 `rt_sigaction` 按客体进程保存信号 1 到 64 的处置方式。线程共享同一份设置。查询会写回登记的处理器、支持的标志、恢复入口和掩码。设置 `SIGKILL` 或 `SIGSTOP` 返回 `EINVAL`。先检查信号集大小，再读入新设置，最后校验信号编号。改为显式忽略或恢复默认忽略（`SIGCHLD`、`SIGCONT`、`SIGURG`、`SIGWINCH`）时，清除进程及各线程已排队的同种信号。登记成功只说明保存了设置，各类递送限制见下表。
 
-`rt_sigprocmask` 按线程管理屏蔽字，过滤不可屏蔽的信号。两项接口的信号集大小均为 8 字节，输入读取失败时不更新。有效更新先于旧值写回，输出地址不可写时返回 `EFAULT` 并保留更新。
+`rt_sigprocmask` 按线程管理屏蔽字，过滤不可屏蔽的信号。解除屏蔽时，若当前处置为显式忽略或默认忽略，调度器丢弃调用线程私有队列和进程共享队列中的同号信号。其他线程的私有队列不变。两项接口的信号集大小均为 8 字节，输入读取失败时不更新。有效更新先于旧值写回，输出地址不可写时返回 `EFAULT` 并保留更新。
 
 `rt_sigpending` 取调用线程私有队列和进程共享队列的并集，与当前线程屏蔽字相交，不消耗信号。可读取低地址端的 0 至 8 个字节。长度为零时不访问缓冲区，长度超过 8 返回 `EINVAL`，输出区不可写返回 `EFAULT`。参见 [内核 do_sigpending](https://android.googlesource.com/kernel/common/+/38d13289ab4876d6bfe77c8777b0e9279af0db79/kernel/signal.c#3240)。
 

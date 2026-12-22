@@ -34,7 +34,10 @@ constexpr uint64_t kMmapUserAddressEnd = 1ULL << 48;
 
 bool zeroPage(const uint8_t *page)
 {
-	return std::all_of(page, page + kGuestPageSize, [](uint8_t value) { return value == 0; });
+	// ROM-backed forks scan multi-GiB reservations. Compare whole pages
+	// without inferring their contents from permissions or residency.
+	alignas(64) static constexpr uint8_t zeros[kGuestPageSize]{};
+	return std::memcmp(page, zeros, sizeof(zeros)) == 0;
 }
 
 long hostPageSize()

@@ -44,10 +44,26 @@ void checkSharedGlobals(RuntimeInstance& instance, uint64_t library) {
     spec.init_size = 8;
     spec.static_offset = offset;
     spec.soinfo = 0x10000;
-    CHECK_RESULT(globals.addTlsModule(1, spec, true));
+    auto startup = globals.addTlsModule(spec, true);
+    CHECK_RESULT(startup);
+    if (!startup.ok()) return;
+    CHECK_EQ(startup.value().id, 1);
+    CHECK_EQ(startup.value().generation, kInitialTlsGeneration + 1);
     globals.finalizeStaticTls();
+
+    // During preinit libc supplies a second generation word to the linker.
+    auto mirror = memory.map(kGuestPageSize, PermReadWrite, "libc-tls-generation");
+    CHECK_RESULT(mirror);
+    if (!mirror.ok()) return;
+    const auto mirror_address = mirror.value().value();
+    CHECK_RESULT(memory.write(mirror.value(), &startup.value().generation, sizeof(uint64_t)));
+    CHECK_RESULT(memory.write(globals.address() + kTlsGenerationLibcOffset, &mirror_address, sizeof(mirror_address)));
     spec.segment_size = 32;
-    CHECK_RESULT(globals.addTlsModule(2, spec, false));
+    auto dynamic = globals.addTlsModule(spec, false);
+    CHECK_RESULT(dynamic);
+    if (!dynamic.ok()) return;
+    CHECK_EQ(dynamic.value().id, 2);
+    CHECK_EQ(dynamic.value().generation, kInitialTlsGeneration + 2);
     auto check = instance.lookupSymbol(library, "check_bionic_globals");
     auto data = instance.mapMemory(2 * kGuestPageSize, PermReadWrite, "bionic-records");
     CHECK_RESULT(check);
@@ -60,15 +76,86 @@ void checkSharedGlobals(RuntimeInstance& instance, uint64_t library) {
     };
     uint64_t table = 0;
     CHECK_RESULT(memory.read(globals.address() + kTlsModuleTableOffset, &table, sizeof(table)));
-    copy(globals.address(), data.value(), kSharedGlobalsSize);
     const auto records = data.value() + kGuestPageSize;
-    for (const bool abandoned : {false, true}) {
-        if (abandoned) globals.abandonTlsModule(1);
-        copy(GuestVA{table}, records, 2 * kTlsModuleSize);
-        auto checked = instance.callFunction(check.value(), {data.value().value(), records.value(), offset, abandoned});
+    const auto verify = [&](uint64_t generation, uint64_t second, uint64_t third = 0, bool rolled_back = false) {
+        uint64_t libc_generation = 0;
+        CHECK_RESULT(memory.read(mirror.value(), &libc_generation, sizeof(libc_generation)));
+        CHECK_EQ(libc_generation, generation);
+        CHECK_EQ(globals.tlsCheckpoint().generation, generation);
+        CHECK_EQ(globals.tlsStaticModuleCount(), 1);
+        CHECK_EQ(globals.tlsModuleCount(), third ? 3 : 2);
+        CHECK(globals.matchesTlsModule(1, startup.value().generation));
+        copy(globals.address(), data.value(), kSharedGlobalsSize);
+        copy(GuestVA{table}, records, (third || rolled_back ? 3 : 2) * kTlsModuleSize);
+        auto checked = instance.callFunction(check.value(), {data.value().value(), records.value(), offset,
+                                                            generation, second, third, rolled_back});
         CHECK_RESULT(checked);
-        if (checked.ok()) CHECK_EQ(checked.value().return_value, 0);
+        if (checked.ok()) {
+            CHECK(!checked.value().exit_code.has_value());
+            CHECK_EQ(checked.value().return_value, 0);
+        }
+    };
+    const auto original = dynamic.value();
+    verify(original.generation, original.generation);
+    const auto fixed = globals.removeDynamicTls(startup.value().id, startup.value().generation);
+    CHECK(!fixed.ok() && fixed.error().code == ErrorCode::InvalidArgument);
+
+    // Android 15 pthread_rwlock.cpp encodes one reader at bit 2 and the
+    // writer flag at bit 31. Neither case may publish a partial change.
+    for (uint32_t state : {1u << 2, 1u << 31}) {
+        CHECK_RESULT(memory.write(globals.address() + kTlsRwlockOffset, &state, sizeof(state)));
+        const auto add = globals.addTlsModule(spec, false);
+        const auto remove = globals.removeDynamicTls(original.id, original.generation);
+        CHECK(!add.ok() && add.error().code == ErrorCode::Unsupported);
+        CHECK(!remove.ok() && remove.error().code == ErrorCode::Unsupported);
+        verify(original.generation, original.generation);
     }
+    const uint32_t unlocked = 0;
+    CHECK_RESULT(memory.write(globals.address() + kTlsRwlockOffset, &unlocked, sizeof(unlocked)));
+    CHECK_RESULT(globals.removeDynamicTls(original.id, original.generation));
+    CHECK(!globals.matchesTlsModule(original.id, original.generation));
+    verify(original.generation, 0);
+
+    // A failed write to libc's mirror must not publish a generation.
+    auto stale_mirror = memory.map(kGuestPageSize, PermReadWrite, "expired-generation");
+    CHECK_RESULT(stale_mirror);
+    if (!stale_mirror.ok()) return;
+    const auto expired = stale_mirror.value().value();
+    CHECK_RESULT(memory.unmap(stale_mirror.value(), kGuestPageSize));
+    CHECK_RESULT(memory.write(globals.address() + kTlsGenerationLibcOffset, &expired, sizeof(expired)));
+    CHECK(!globals.addTlsModule(spec, false).ok());
+    CHECK_RESULT(memory.write(globals.address() + kTlsGenerationLibcOffset, &mirror_address, sizeof(mirror_address)));
+    verify(original.generation, 0);
+
+    // A failed graph can fill a pre-existing hole and append another slot.
+    // Roll back both allocations without rewinding the published generation.
+    const auto mark = globals.tlsCheckpoint();
+    auto reused = globals.addTlsModule(spec, false);
+    CHECK_RESULT(reused);
+    if (!reused.ok()) return;
+    CHECK_EQ(reused.value().id, original.id);
+    CHECK_EQ(reused.value().generation, original.generation + 1);
+    const auto stale = globals.removeDynamicTls(original.id, original.generation);
+    CHECK(!stale.ok() && stale.error().code == ErrorCode::InvalidArgument);
+    verify(reused.value().generation, reused.value().generation);
+    auto appended = globals.addTlsModule(spec, false);
+    CHECK_RESULT(appended);
+    if (!appended.ok()) return;
+    CHECK_EQ(appended.value().id, 3);
+    CHECK_EQ(appended.value().generation, reused.value().generation + 1);
+    verify(appended.value().generation, reused.value().generation, appended.value().generation);
+    CHECK_RESULT(globals.rollbackTlsModules(mark));
+    CHECK(!globals.matchesTlsModule(reused.value().id, reused.value().generation));
+    CHECK(!globals.matchesTlsModule(appended.value().id, appended.value().generation));
+    verify(appended.value().generation, 0, 0, true);
+
+    auto replacement = globals.addTlsModule(spec, false);
+    CHECK_RESULT(replacement);
+    if (!replacement.ok()) return;
+    CHECK_EQ(replacement.value().id, original.id);
+    CHECK_EQ(replacement.value().generation, appended.value().generation + 1);
+    CHECK(!globals.removeDynamicTls(reused.value().id, reused.value().generation).ok());
+    verify(replacement.value().generation, replacement.value().generation);
 }
 
 void checkSourceBuiltBionic() {

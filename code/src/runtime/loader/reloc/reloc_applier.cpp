@@ -259,8 +259,7 @@ Result<void> RelocApplier::applyOne(Module &module, const ElfRelocation &relocat
 				return Error{ ErrorCode::Unsupported,
 					module.soname + ": dynamic TLS descriptor without a resolver thunk" };
 			}
-			auto arg = allocateTlsDescArg(reference.owner->tls_first_generation,
-				reference.owner->tls_module_id,
+			auto arg = allocateTlsDescArg(module, *reference.owner,
 				reference.value + static_cast<uint64_t>(relocation.addend));
 			if (!arg.ok())
 			{
@@ -365,61 +364,28 @@ Result<void> RelocApplier::ensureTlsDescStubs()
 	return {};
 }
 
-Result<void> RelocApplier::rollbackDescriptors(const DescriptorMark &mark)
-{
-	Result<void> result;
-	while (tlsdesc_pages_.size() > mark.pages)
-	{
-		auto released = memory_.unmap(tlsdesc_pages_.back(), kGuestPageSize);
-		if (!released.ok() && result.ok()) result = released.error();
-		tlsdesc_pages_.pop_back();
-	}
-	tlsdesc_arg_cursor_ = mark.cursor;
-	tlsdesc_arg_end_ = mark.end;
-	return result;
-}
-
-Result<GuestVA> RelocApplier::allocateTlsDescArg(uint64_t generation, uint64_t module_id, uint64_t offset)
+Result<GuestVA> RelocApplier::allocateTlsDescArg(Module &requester, const Module &owner, uint64_t offset)
 {
 	// TlsDynamicResolverArg { generation, TlsIndex { module_id, offset } }.
-	constexpr uint64_t kArgSize = 24;
-	constexpr uint64_t kArgAlign = 8;
-
-	auto ensureRoom = [&]() -> Result<void> {
-		const uint64_t start =
-			tlsdesc_arg_cursor_.value() == 0 ? 0 : alignUp(tlsdesc_arg_cursor_.value(), kArgAlign);
-		if (tlsdesc_arg_cursor_.value() != 0 && start <= tlsdesc_arg_end_.value() &&
-		    kArgSize <= tlsdesc_arg_end_.value() - start)
-		{
-			return {};
-		}
+	// The descriptor belongs to the requesting DSO even when the TLS variable
+	// lives in another one. Its pages are released with that DSO on rollback or close.
+	const uint64_t values[] = { owner.tls_first_generation, owner.tls_module_id, offset };
+	static_assert(sizeof(values) <= kGuestPageSize);
+	if (requester.tlsdesc_pages.empty() || requester.tlsdesc_used > kGuestPageSize - sizeof(values))
+	{
 		auto page = memory_.map(kGuestPageSize, PermReadWrite, "[loader] tlsdesc-args");
-		if (!page.ok())
-		{
-			return page.error();
-		}
-		tlsdesc_pages_.push_back(page.value());
-		tlsdesc_arg_cursor_ = page.value();
-		tlsdesc_arg_end_ = GuestVA{ page.value().value() + kGuestPageSize };
-		return {};
-	};
+		if (!page.ok()) return page.error();
+		requester.tlsdesc_pages.push_back(page.value());
+		requester.tlsdesc_used = 0;
+	}
 
-	if (auto room = ensureRoom(); !room.ok())
-	{
-		return room.error();
-	}
-	const uint64_t address = alignUp(tlsdesc_arg_cursor_.value(), kArgAlign);
-	if (address > tlsdesc_arg_end_.value() || kArgSize > tlsdesc_arg_end_.value() - address)
-	{
-		return Error{ ErrorCode::OutOfMemory, "dynamic TLSDESC argument area is full" };
-	}
-	const uint64_t values[3] = { generation, module_id, offset };
-	if (auto written = memory_.write(GuestVA{ address }, values, sizeof(values)); !written.ok())
+	const GuestVA address = requester.tlsdesc_pages.back() + requester.tlsdesc_used;
+	if (auto written = memory_.write(address, values, sizeof(values)); !written.ok())
 	{
 		return written.error();
 	}
-	tlsdesc_arg_cursor_ = GuestVA{ address + kArgSize };
-	return GuestVA{ address };
+	requester.tlsdesc_used += sizeof(values);
+	return address;
 }
 
 } // namespace duckemu::runtime::loader

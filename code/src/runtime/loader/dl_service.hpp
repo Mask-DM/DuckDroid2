@@ -95,7 +95,10 @@ class DlService
 	// dl_iterate_phdr enumeration, in load order.
 	virtual std::vector<DlModuleInfo> moduleList() = 0;
 
-	// Only the final guest reference can cause a nested destructor call.
+	// Bionic passes an address in the DSO, independently of dlopen handles.
+	virtual Result<void> threadLocalDtor(uint64_t dso, bool add, bool allow_unload,
+		const GuestCall &call_guest) = 0;
+	// Either kind of final reference may cause nested guest destructor calls.
 	virtual Result<void> close(uint64_t handle, bool allow_unload, const GuestCall &call_guest) = 0;
 };
 

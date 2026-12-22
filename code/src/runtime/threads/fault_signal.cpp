@@ -263,7 +263,7 @@ Result<void> ThreadScheduler::returnFromFaultSignal(RuntimeThread &thread)
 	{
 		return Error{ ErrorCode::EmulationFault, "rt_sigreturn: CPU state restore failed" };
 	}
-	thread.blocked_signals = frame.mask & ~kUnblockableSignals;
+	setSignalMask(thread, frame.mask);
 	// Linux restore_altstack leaves the existing stack intact on invalid settings.
 	(void)thread.signal_stack.install(frame.stack, cpu.sp);
 	thread.next_pc = GuestVA{ cpu.pc };

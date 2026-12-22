@@ -84,6 +84,8 @@ class ThreadSystem
 	virtual int64_t suspendProcess(RuntimeThread &thread, uint64_t signal_mask) = 0;
 	// The ARM64 kernel sigaction ABI: handler, flags, restorer, mask at 0, 8, 16, 24.
 	virtual int64_t signalAction(uint32_t signal, const SignalAction *action, SignalAction &previous) = 0;
+	// Install the mask and discard newly unblocked ignored signals.
+	virtual void setSignalMask(RuntimeThread &thread, uint64_t mask) = 0;
 	// Snapshot of the caller's blocked pending signals, without consuming either queue.
 	[[nodiscard]] virtual uint64_t pendingSignalMask(const RuntimeThread &thread) const = 0;
 	virtual int64_t waitSignal(RuntimeThread &thread, uint64_t signal_mask, GuestVA info,

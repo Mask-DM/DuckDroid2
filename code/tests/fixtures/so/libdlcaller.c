@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <link.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -121,6 +122,74 @@ int dependency_handle_checks(unsigned long open_address, unsigned long symbol_ad
 		return 10;
 	}
 	return 0;
+}
+
+typedef int (*tls_atexit_fn)(void (*)(void *), void *, void *);
+struct tls_dtor_probe
+{
+	tls_atexit_fn register_fn;
+	unsigned record;
+	void *liba;
+	bool liba_first;
+	int (*add)(int);
+};
+
+static void tls_group_dtor(void *arg)
+{
+	struct tls_dtor_probe *probe = arg;
+	probe->record = probe->add(5);
+}
+
+static void *tls_group_worker(void *arg)
+{
+	struct tls_dtor_probe *probe = arg;
+	const void *caller = __builtin_return_address(0);
+	// b_add lies in libb, a DT_NEEDED of both liba and libdlcaller.
+	void *dso = __loader_dlsym(probe->liba, "b_add", caller);
+	probe->add = (int (*)(int))dso;
+	if (!dso || probe->register_fn(tls_group_dtor, probe, dso)) return (void *)11;
+	if (__loader_dlclose(probe->liba) || probe->record) return (void *)12;
+
+	__loader_dlerror();
+	void *held = __loader_dlopen("liba.so", RTLD_NOW | RTLD_NOLOAD, caller);
+	if (!probe->liba_first) return !held && __loader_dlerror() ? 0 : (void *)13;
+	if (held != probe->liba || __loader_dlclose(held)) return (void *)14;
+	return 0;
+}
+
+static void *tls_dtor_worker(void *arg)
+{
+	struct tls_dtor_probe *probe = arg;
+	const void *caller = __builtin_return_address(0);
+	void *handle = __loader_dlopen("libtls.so", RTLD_NOW, caller);
+	if (!handle) return (void *)1;
+	int (*install)(tls_atexit_fn, unsigned *) =
+		(int (*)(tls_atexit_fn, unsigned *))__loader_dlsym(handle, "tls_register_dtors", caller);
+	if (!install || install(probe->register_fn, &probe->record)) return (void *)2;
+	if (__loader_dlclose(handle) || probe->record) return (void *)3;
+
+	// Both destructors still need this DSO, even without an explicit open.
+	void *held = __loader_dlopen("libtls.so", RTLD_NOW | RTLD_NOLOAD, caller);
+	if (held != handle) return (void *)4;
+	if (__loader_dlclose(held) || probe->record) return (void *)5;
+	return 0;
+}
+
+int tls_destructor_checks(__typeof__(&pthread_create) create, __typeof__(&pthread_join) join,
+	tls_atexit_fn register_fn, void *liba, bool liba_first)
+{
+	struct tls_dtor_probe probe = { .register_fn = register_fn, .liba = liba, .liba_first = liba_first };
+	pthread_t thread;
+	if (create(&thread, 0, liba ? tls_group_worker : tls_dtor_worker, &probe)) return 6;
+	void *status;
+	if (join(thread, &status)) return 7;
+	if (status) return (int)(uintptr_t)status;
+	if (liba) return probe.record == 12 ? 0 : 15;
+	// Two LIFO thread destructors read TLS values 2 and 1, then ELF fini appends 3.
+	if (probe.record != 213) return 8;
+	__loader_dlerror();
+	if (__loader_dlopen("libtls.so", RTLD_NOW | RTLD_NOLOAD, __builtin_return_address(0))) return 9;
+	return __loader_dlerror() ? 0 : 10;
 }
 
 int load_plugin(void)

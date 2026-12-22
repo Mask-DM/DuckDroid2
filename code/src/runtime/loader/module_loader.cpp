@@ -179,7 +179,6 @@ Result<void> ModuleLoader::inheritRuntimeStateFrom(const ModuleLoader &source)
 	namespace_handles_ = source.namespace_handles_;
 	anonymous_namespace_ = source.anonymous_namespace_;
 	tls_layout_ = source.tls_layout_;
-	next_tls_module_id_ = source.next_tls_module_id_;
 	static_tls_finished_ = source.static_tls_finished_;
 	next_base_ = source.next_base_;
 	relocations_.copyRuntimeStateFrom(source.relocations_);
@@ -487,7 +486,10 @@ Result<uint64_t> ModuleLoader::loadInNamespace(std::string_view name, NamespaceS
 				}
 			}
 			if (trace) trace->candidate(source, "resolved");
-			return loadResolvedPath(host_path.value(), local_name, options, std::move(canonical_guest_path), trace);
+			// A dependency first loaded across a namespace boundary starts its own group.
+			const auto root = local_name == namespace_name ? selection.local_group_root : 0;
+			return loadResolvedPath(host_path.value(), local_name, options, std::move(canonical_guest_path),
+				trace, PathOrigin::Guest, root);
 		};
 
 		if (explicit_path)
@@ -530,7 +532,8 @@ std::string ModuleLoader::canonicalPath(const std::string &path) const
 }
 
 Result<uint64_t> ModuleLoader::loadResolvedPath(const std::string &path, std::string_view namespace_name,
-	const DlOpenOptions &options, std::string guest_path, observer::LoadTrace *trace, PathOrigin origin)
+	const DlOpenOptions &options, std::string guest_path, observer::LoadTrace *trace, PathOrigin origin,
+	uint64_t local_group_root)
 {
 	if (initialization_ && initialization_->expired()) return initialization_->timeout();
 	if (guest_path.empty() && vfs_.isApkLibrary(path))
@@ -598,13 +601,12 @@ Result<uint64_t> ModuleLoader::loadResolvedPath(const std::string &path, std::st
 	const size_t first_module = registry_.size();
 	const size_t first_initializer = initializers_.size();
 	const size_t first_fixup = ifunc_fixups_.size();
-	const auto descriptors = relocations_.descriptorMark();
 	const auto tls_layout = tls_layout_;
-	const auto next_id = next_tls_module_id_;
+	const auto tls_mark = globals_ ? globals_->tlsCheckpoint() : BionicGlobals::TlsCheckpoint{};
 	const auto next_base = next_base_;
 
 	auto module = loadImage(path, std::move(image).value(), std::move(opened).value(), input.value().mapping,
-		namespace_name, options, std::move(guest_path), trace);
+		namespace_name, options, std::move(guest_path), trace, local_group_root);
 	if (module.ok()) return module.value()->handle;
 
 	initializers_.resize(first_initializer);
@@ -613,8 +615,7 @@ Result<uint64_t> ModuleLoader::loadResolvedPath(const std::string &path, std::st
 	auto check = [&](Result<void> result) {
 		if (!result.ok() && rollback.ok()) rollback = result.error();
 	};
-	check(relocations_.rollbackDescriptors(descriptors));
-	if (globals_) check(globals_->rollbackTlsModules(next_id - 1));
+	if (globals_) check(globals_->rollbackTlsModules(tls_mark));
 	while (registry_.size() > first_module)
 	{
 		const Module &added = *registry_.modules().back();
@@ -635,7 +636,6 @@ Result<uint64_t> ModuleLoader::loadResolvedPath(const std::string &path, std::st
 		registry_.erase(added.handle);
 	}
 	tls_layout_ = tls_layout;
-	next_tls_module_id_ = next_id;
 	next_base_ = next_base;
 	if (!rollback.ok())
 		return Error{ rollback.error().code, module.error().message + " (load rollback: " +
@@ -645,7 +645,7 @@ Result<uint64_t> ModuleLoader::loadResolvedPath(const std::string &path, std::st
 
 Result<Module *> ModuleLoader::loadImage(const std::string &path, ElfImage parsed,
 	vfs::LibraryFile file, const MappedFileSlice &mapping, std::string_view namespace_name, const DlOpenOptions &options,
-	std::string guest_path, observer::LoadTrace *trace)
+	std::string guest_path, observer::LoadTrace *trace, uint64_t local_group_root)
 {
 	if (trace) trace->enter(LoadStage::Map);
 	const ElfImage &elf = parsed;
@@ -725,6 +725,7 @@ Result<Module *> ModuleLoader::loadImage(const std::string &path, ElfImage parse
 	}
 
 	Module &registered = registry_.add(std::make_unique<Module>(std::move(module)));
+	registered.local_group_root = local_group_root ? local_group_root : registered.handle;
 
 	// DUCKEMU_LOAD_TRACE=1: address-space layout, one line per module.
 	if (std::getenv("DUCKEMU_LOAD_TRACE") != nullptr)
@@ -796,15 +797,10 @@ Result<Module *> ModuleLoader::loadImage(const std::string &path, ElfImage parse
 					     ~uint64_t{ 0 };
 		spec.soinfo = registered.base;
 
-		const uint32_t module_id = next_tls_module_id_;
-		auto generation = globals_->addTlsModule(module_id, spec, registered.tls_static);
-		if (!generation.ok())
-		{
-			return generation.error();
-		}
-		registered.tls_module_id = module_id;
-		registered.tls_first_generation = generation.value();
-		++next_tls_module_id_;
+		auto registration = globals_->addTlsModule(spec, registered.tls_static);
+		if (!registration.ok()) return registration.error();
+		registered.tls_module_id = registration.value().id;
+		registered.tls_first_generation = registration.value().generation;
 
 		// The bootstrap main-thread block predates libc's thread machinery.
 		// Static images go into it now; libc's final mapping and every later
@@ -848,7 +844,8 @@ Result<Module *> ModuleLoader::loadImage(const std::string &path, ElfImage parse
 			if (trace) trace->enter(LoadStage::Lookup);
 			if (!registered.linker_namespace.empty())
 			{
-				return loadInNamespace(needed, { registered.linker_namespace, LookupKind::Dependency }, {}, trace);
+				return loadInNamespace(needed,
+					{ registered.linker_namespace, LookupKind::Dependency, registered.local_group_root }, {}, trace);
 			}
 			// A bare DT_NEEDED uses the same SONAME lookup as dlopen. In
 			// particular, do not parse a second copy of an already loaded
@@ -867,7 +864,8 @@ Result<Module *> ModuleLoader::loadImage(const std::string &path, ElfImage parse
 			{
 				return resolved_path.error();
 			}
-			return loadResolvedPath(resolved_path.value(), {}, {}, {}, trace);
+			return loadResolvedPath(resolved_path.value(), {}, {}, {}, trace, PathOrigin::Guest,
+				registered.local_group_root);
 		};
 		const auto dependency = load_dependency();
 		const bool ok = dependency.ok();
@@ -1101,10 +1099,18 @@ void ModuleLoader::retainIfuncProvider(const IfuncFixup &fixup, GuestVA implemen
 		requester->retainProvider(registry_.findContaining(implementation.value()));
 }
 
+Module &ModuleLoader::localGroupRoot(Module &owner) const
+{
+	// An independently retained dependency can outlive its original root.
+	// Registry handles are monotonic, even if another DSO reuses the address.
+	if (auto *root = registry_.findByHandle(owner.local_group_root)) return *root;
+	return owner;
+}
+
 std::vector<Module *> ModuleLoader::unloadOrder(Module &closing) const
 {
-	// Mark live roots with the last open of 'closing' omitted. Visiting the
-	// remaining closure in reverse postorder handles shared edges and cycles.
+	// Mark live roots, then visit the remaining closure in reverse postorder
+	// to handle shared edges and cycles.
 	std::unordered_set<uint64_t> visited;
 	std::vector<Module *> order;
 	const auto visit = [&](auto &self, Module *module, bool collect) -> void {
@@ -1115,7 +1121,7 @@ std::vector<Module *> ModuleLoader::unloadOrder(Module &closing) const
 	};
 	for (const auto &root : registry_.modules())
 	{
-		if (root->pinned || root->is_virtual || (root.get() != &closing && root->guest_opens))
+		if (root->pinned || root->is_virtual || root->guest_opens || !root->tls_dtors.empty())
 			visit(visit, root.get(), false);
 	}
 	visit(visit, &closing, true);
@@ -1125,6 +1131,12 @@ std::vector<Module *> ModuleLoader::unloadOrder(Module &closing) const
 
 Result<void> ModuleLoader::unmapModule(const Module &module)
 {
+	if (module.has_tls)
+	{
+		if (!globals_) return Error{ ErrorCode::Internal, "PT_TLS module without shared globals" };
+		auto removed = globals_->removeDynamicTls(module.tls_module_id, module.tls_first_generation);
+		if (!removed.ok()) return removed.error();
+	}
 	if (auto released = unmapSegments(module); !released.ok()) return released.error();
 	if (module.owns_phdr)
 	{
@@ -1149,6 +1161,11 @@ Result<void> ModuleLoader::releaseSegment(const Module &module, uint64_t start, 
 Result<void> ModuleLoader::unmapSegments(const Module &module)
 {
 	Result<void> result;
+	for (const auto page : module.tlsdesc_pages)
+	{
+		auto released = memory_.unmap(page, kGuestPageSize);
+		if (!released.ok() && result.ok()) result = released.error();
+	}
 	for (const ElfSegment &segment : module.segments)
 	{
 		if (segment.memsz == 0)

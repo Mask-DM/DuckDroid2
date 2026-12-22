@@ -55,22 +55,7 @@ class RelocApplier
 		tlsdesc_weak_ = source.tlsdesc_weak_;
 		tlsdesc_dynamic_ = source.tlsdesc_dynamic_;
 		tlsdesc_ready_ = source.tlsdesc_ready_;
-		tlsdesc_arg_cursor_ = source.tlsdesc_arg_cursor_;
-		tlsdesc_arg_end_ = source.tlsdesc_arg_end_;
-		tlsdesc_pages_ = source.tlsdesc_pages_;
 	}
-
-	struct DescriptorMark
-	{
-		size_t pages;
-		GuestVA cursor;
-		GuestVA end;
-	};
-	[[nodiscard]] DescriptorMark descriptorMark() const
-	{
-		return { tlsdesc_pages_.size(), tlsdesc_arg_cursor_, tlsdesc_arg_end_ };
-	}
-	Result<void> rollbackDescriptors(const DescriptorMark &mark);
 
 	// bionic's tlsdesc_resolver_dynamic, implemented as a host thunk. The
 	// descriptor is {func, arg} and arg points at a TlsDynamicResolverArg.
@@ -93,7 +78,7 @@ class RelocApplier
 		const ElfSymbol *symbol,
 		bool weak_reference) const;
 	Result<void> ensureTlsDescStubs();
-	Result<GuestVA> allocateTlsDescArg(uint64_t generation, uint64_t module_id, uint64_t offset);
+	Result<GuestVA> allocateTlsDescArg(Module &requester, const Module &owner, uint64_t offset);
 
 	RuntimeMemory &memory_;
 	const SymbolResolver &resolver_;
@@ -104,11 +89,6 @@ class RelocApplier
 	GuestVA tlsdesc_weak_{};
 	GuestVA tlsdesc_dynamic_{};
 	bool tlsdesc_ready_ = false;
-	// TlsDynamicResolverArg objects: 24 bytes each, referenced by dynamic
-	// TLSDESC descriptors for the lifetime of the module.
-	std::vector<GuestVA> tlsdesc_pages_;
-	GuestVA tlsdesc_arg_cursor_{};
-	GuestVA tlsdesc_arg_end_{};
 };
 
 } // namespace duckemu::runtime::loader

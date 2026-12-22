@@ -120,6 +120,21 @@ static int check_java_exception(JNIEnv *env, jclass expected_type, jmethodID get
     return check_text_value(env, message, length, expected, length);
 }
 
+static int check_lookup_exceptions(JNIEnv *env)
+{
+    jclass type = (*env)->FindClass(env, "java/lang/ClassNotFoundException");
+    if (!type) return 0;
+    jmethodID message = (*env)->GetMethodID(env, type, "getMessage", "()Ljava/lang/String;");
+    if (!message) return 0;
+    static const char name[] = "org.duckdroid.AbsentForProbe";
+    const char *lookups[] = { "org/duckdroid/AbsentForProbe", "[Lorg/duckdroid/AbsentForProbe;" };
+    for (unsigned i = 0; i < sizeof(lookups) / sizeof(lookups[0]); ++i) {
+        if ((*env)->FindClass(env, lookups[i]) || !(*env)->ExceptionCheck(env) ||
+            !check_java_exception(env, type, message, name, sizeof(name) - 1)) return 0;
+    }
+    return !(*env)->ExceptionCheck(env);
+}
+
 static void call_static_void_v(JNIEnv *env, jclass type, jmethodID method, ...)
 {
     va_list arguments;
@@ -1260,7 +1275,7 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved)
     }
 
     if ((*env)->PushLocalFrame(env, 48) != JNI_OK) return JNI_ERR;
-    const int declared_ok = check_declared_members(env, probe);
+    const int declared_ok = check_lookup_exceptions(env) && check_declared_members(env, probe);
     (*env)->PopLocalFrame(env, NULL);
     if (!declared_ok || (*env)->ExceptionCheck(env)) return JNI_ERR;
 
