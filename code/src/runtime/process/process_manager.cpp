@@ -236,6 +236,29 @@ ProcessManager::~ProcessManager()
 	owner_.impl_->scheduler->stop();
 }
 
+std::optional<int64_t> ProcessManager::signalChild(const GuestSignalSource &source, uint32_t signal)
+{
+	if (!source.target_pid || (signal != 0 && signal != threads::kKillSignalNumber)) return std::nullopt;
+	const auto it = children_.find(*source.target_pid);
+	if (it == children_.end()) return std::nullopt;
+	auto &child = *it->second;
+	std::lock_guard lock(child.mutex);
+	if (child.reaped) return svc::kError(svc::kEsrch);
+	// An unreaped zombie still has a PID. Its exit status is final.
+	if (signal == 0 || child.finished || child.stopping) return 0;
+
+	auto &scheduler = *child.instance->impl_->scheduler;
+	if (scheduler.stopping() || (child.exec_image && child.exec_image->impl_->scheduler->stopping())) return 0;
+	// Fork and exec images share the execution lock. Stop the original
+	// scheduler, which cancels its replacement images, and release a
+	// possible exec stop. Only finishClone publishes the wait status.
+	child.stopping = true;
+	child.stopped = false;
+	scheduler.terminateBySignal(signal, source);
+	child.resume_cv.notify_all();
+	return 0;
+}
+
 void ProcessManager::stopChild(const std::shared_ptr<Child> &child)
 {
 	std::lock_guard<std::mutex> lock(child->mutex);
@@ -541,6 +564,9 @@ void ProcessManager::notify(const std::shared_ptr<Child> &child)
 	bool send = action.handler != 1;
 	{
 		std::lock_guard lock(child->mutex);
+		// pauseAtExec released the child lock to acquire the family lock.
+		// A concurrent kill or continue may have cancelled the stop.
+		if (!child->finished && !child->stopped) return;
 		if (!child->finished && (action.flags & threads::kSaNoChildStop)) send = false;
 	}
 	if (send) child_signal_pending_ = true;

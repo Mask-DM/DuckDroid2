@@ -338,12 +338,18 @@ void checkAutoReap(bool ignore) {
     }
 }
 
-void checkChildExit(bool by_signal) {
+enum class ChildExit : uint64_t { Normal, SelfKill, ParentKill, EarlyKill, ExecKill };
+
+void checkChildExit(ChildExit mode) {
+    const bool by_signal = mode != ChildExit::Normal;
     RuntimeConfig config;
     config.parent_pid = 1;
     config.default_timeout_us = 5000000;
     config.library_search_paths = { DUCKEMU_SO_DIR };
-    config.trace_path = test::tracePath(by_signal ? "10f_child_sigkill.log" : "10f_child_exit137.log");
+    config.filesystem_roots = { DUCKEMU_BLOB_DIR };
+    constexpr const char* traces[] = {"10f_child_exit137.log", "10f_child_sigkill.log",
+                                      "10f_parent_kill.log", "10f_early_kill.log", "10f_exec_kill.log"};
+    config.trace_path = test::tracePath(traces[static_cast<size_t>(mode)]);
     auto instance = RuntimeInstance::create(config);
     CHECK_RESULT(instance);
     if (!instance.ok()) { return; }
@@ -354,7 +360,7 @@ void checkChildExit(bool by_signal) {
     auto data = instance.value()->mapMemory(kGuestPageSize, PermReadWrite, "child-exit-report");
     CHECK_RESULT(entry); CHECK_RESULT(data);
     if (!entry.ok() || !data.ok()) { return; }
-    auto call = instance.value()->callFunction(entry.value(), {by_signal, data.value().value()});
+    auto call = instance.value()->callFunction(entry.value(), {static_cast<uint64_t>(mode), data.value().value()});
     CHECK_RESULT(call);
     if (!call.ok()) { return; }
     CHECK(!call.value().exit_code.has_value());
@@ -363,6 +369,7 @@ void checkChildExit(bool by_signal) {
     CHECK_EQ(children.size(), 1);
     if (children.size() != 1) { return; }
     CHECK_EQ(call.value().return_value, children[0].pid);
+    CHECK(children[0].state == "exited" && children[0].error.empty());
     CHECK(children[0].reaped);
     CHECK_EQ(children[0].retained_images, 0u);
     CHECK_EQ(children[0].joinable_workers, 0u);
@@ -478,7 +485,7 @@ void checkExit137(bool replace) {
     auto raw = guest.lookupSymbol(lib.value(), "vfs_syscall");
     CHECK_RESULT(raw);
     if (!raw.ok()) return;
-    // A cross-process request is currently degraded and not delivered.
+    // An unrelated PID must not terminate the sender.
     auto ignored = guest.callFunction(raw.value(), {129, config.pid + 1, 9});
     CHECK_RESULT(ignored);
     if (!ignored.ok()) return;
@@ -1804,8 +1811,11 @@ int main(int argc, char** argv) {
     }
     checkAutoReap(false);
     checkAutoReap(true);
-    checkChildExit(true);
-    checkChildExit(false);
+    checkChildExit(ChildExit::SelfKill);
+    checkChildExit(ChildExit::Normal);
+    checkChildExit(ChildExit::ParentKill);
+    checkChildExit(ChildExit::EarlyKill);
+    checkChildExit(ChildExit::ExecKill);
     checkFailedExecRetirement();
     checkExit137(false);
     checkExit137(true);

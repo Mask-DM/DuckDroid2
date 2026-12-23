@@ -516,6 +516,8 @@ Result<CallResult> ThreadScheduler::callFrame(GuestVA entry, const Arm64Call &fr
 	}
 	if (stopping_.load(std::memory_order_acquire))
 	{
+		// The parent can signal a fork child before its first guest turn.
+		if (resume_context && group_result_.termination_signal) return group_result_;
 		return Error{ ErrorCode::InvalidArgument, "the instance is stopping" };
 	}
 	if (main_->state == ThreadState::Exited)
@@ -1507,6 +1509,12 @@ int64_t ThreadScheduler::waitSignal(RuntimeThread &thread, uint64_t signal_mask,
 
 std::optional<int64_t> ThreadScheduler::raiseSignal(const GuestSignalSource &source, uint32_t signal)
 {
+	if (source.syscall == GuestSignalSource::Syscall::Kill && source.target_pid.value_or(0) != 0 &&
+		*source.target_pid != config_.pid)
+	{
+		if (!process_manager_) return std::nullopt;
+		return process_manager_->signalChild(source, signal);
+	}
 	constexpr int32_t kSiUser = 0;
 	constexpr int32_t kSiTkill = -6;
 	const auto target_tid = source.target_tid;

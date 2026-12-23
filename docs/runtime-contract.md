@@ -575,7 +575,9 @@ SVE、SME 和其他扩展上下文未实现。其他原因引起的总线错误�
 
 ## 客体进程的信号终止
 
-`kill` 指向自身或当前进程组、`tkill` 或 `tgkill` 指向本进程有效线程时，`SIGKILL` 终止当前客体的整个线程组。线程号不存在时返回 `ESRCH`。信号 0 只检查目标是否存在。处理范围限于当前运行实例，进程组中的其他进程和宿主进程不参与递送。
+`kill` 指向自身或当前进程组、`tkill` 或 `tgkill` 指向本进程有效线程时，`SIGKILL` 终止当前客体的整个线程组。线程号不存在时返回 `ESRCH`。信号 0 只检查目标是否存在。进程组中的其他进程和宿主进程不参与递送。
+
+父进程可以用正数 PID 对直接子进程调用 `kill(pid, 0)` 和 `kill(pid, SIGKILL)`。前者检查存在性，后者请求终止子进程，包括替换后的执行映像。子进程退出后由原有的 `SIGCHLD` 和 `wait4` 路径报告状态。已退出但尚未回收的子进程仍可查询，追加信号不会改变其结束状态。已回收的子进程返回 `ESRCH`。不支持向任意进程或其他进程的指定线程递送信号。
 
 `RuntimeInstance::CallResult.termination_signal` 在信号终止时记录信号编号，其余情况为 0。信号终止时 `exit_code` 按 128 加信号编号报告。使用 `--exec` 时，worker 向标准错误输出终止信号。客体父进程能通过 `wait4` 和 `SIGCHLD` 区分下列情况。
 
@@ -606,7 +608,7 @@ SVE、SME 和其他扩展上下文未实现。其他原因引起的总线错误�
 | 可写层文件修改影响已有映射 | `file mapping updates are local to the address space` | 仅同步当前地址空间 |
 | `rt_sigaction`，登记其余非 SIGSEGV 信号 | `signal disposition is stored without general asynchronous delivery` | 已保存处置方式，尚未实现通用异步递送 |
 | `kill(0, SIGKILL)` | `SIGKILL for process group zero reaches only the current guest process` | 仅终止当前运行实例，未实现对同组其他进程的递送 |
-| `kill`、`tkill`、`tgkill` 的降级分支 | `general asynchronous or cross-process signals are not delivered` | 当前运行实例的部分阻塞信号可排队，不提供通用异步递送或跨进程投递 |
+| `kill`、`tkill`、`tgkill` 的降级分支 | `general asynchronous or cross-process signals are not delivered` | 当前运行实例的部分阻塞信号可排队，跨进程仅支持上文的直接子进程操作 |
 | `clone` 的不支持标志组合 | `clone flags are not implemented for this process model` | 有限的进程创建与共享内存的线程创建分别处理，详见[线程系统调用](../code/src/runtime/svc/handlers/thread_handlers.cpp) |
 | `wait4` 指定 `WUNTRACED` 或 `WCONTINUED` | `wait4 accepts WUNTRACED/WCONTINUED; only ptrace stops currently generate non-exit status` | 除退出状态外，仅报告 ptrace 停止事件 |
 | 宿主同步回调中的嵌套客体调用需要挂起线程 | `blocking syscall in a host-owned nested guest call is not supported` | 调度器无法恢复被挂起的内层调用。需要挂起时返回 `-EDEADLK`，可立即完成的调用保留原结果。只有到达指定返回地址才读取回调返回值 |

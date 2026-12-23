@@ -712,18 +712,35 @@ long child_autoreap_checks(long ignore)
 }
 
 // Report the raw wait4 status and the corresponding SIGCHLD code and status.
-long child_exit_checks(long by_signal, int *report)
+long child_exit_checks(long mode, int *report)
 {
-	enum { SIGCHLD = 17, SIGKILL = 9 };
+	enum { SIGCHLD = 17, SIGKILL = 9, SELF_KILL = 1, PARENT_KILL = 2, EARLY_KILL = 3, EXEC_KILL = 4 };
 	const unsigned long mask = 1UL << (SIGCHLD - 1);
 	if (sys4(135, 0, (long)&mask, 0, sizeof(mask)) != 0) // SIG_BLOCK
 	{
 		return -1;
 	}
+	long ready = mode == PARENT_KILL ? sys2(SYS_EVENTFD2, 0, 0) : 0;
+	if (ready < 0) return ready;
 	long pid = sys5(220, SIGCHLD, 0, 0, 0, 0);
 	if (pid == 0)
 	{
-		if (by_signal)
+		if (mode == EXEC_KILL)
+		{
+			const char *argv[] = { "/02_exit_group.elf", 0 };
+			if (sys4(117, 0, 0, 0, 0) == 0) // PTRACE_TRACEME
+				sys3(221, (long)argv[0], (long)argv, 0);
+		}
+		else if (mode == PARENT_KILL || mode == EARLY_KILL)
+		{
+			// A missed signal must produce a normal exit before sigtimedwait expires.
+			const unsigned long one = 1;
+			const struct timespec limit = { 0, 500000000 };
+			if (mode == PARENT_KILL && sys3(SYS_WRITE, ready, (long)&one, sizeof(one)) != sizeof(one))
+				sys1(94, 3);
+			sys2(101, (long)&limit, 0); // nanosleep
+		}
+		else if (mode == SELF_KILL)
 		{
 			long self = sys1(172, 0); // getpid
 			if (self > 0)
@@ -731,7 +748,7 @@ long child_exit_checks(long by_signal, int *report)
 				sys2(129, self, SIGKILL);
 			}
 		}
-		sys1(94, by_signal ? 2 : 137); // A successful SIGKILL must not reach exit_group.
+		sys1(94, mode ? 2 : 137); // A successful SIGKILL must not reach exit_group.
 		__builtin_unreachable();
 	}
 	if (pid < 0)
@@ -746,6 +763,20 @@ long child_exit_checks(long by_signal, int *report)
 	} info;
 	_Static_assert(sizeof(info) == 128, "ARM64 siginfo_t size");
 	const struct timespec timeout = { 2, 0 };
+	if (mode == PARENT_KILL && (blocking_counter_read(ready) != 1 || sys1(SYS_CLOSE, ready))) return -3;
+	if (mode == EXEC_KILL)
+	{
+		// Consume the exec stop before checking the final SIGCHLD.
+		int stop = 0;
+		if (sys4(260, pid, (long)&stop, 0, 0) != pid || stop != 0x57f) return -8;
+		if (sys4(137, (long)&mask, (long)&info, (long)&timeout, sizeof(mask)) != SIGCHLD ||
+			info.pid != pid || info.code != 4) return -9;
+	}
+	if (mode >= PARENT_KILL)
+	{
+		if (sys2(129, pid, 0)) return -4;
+		if (sys2(129, pid, SIGKILL)) return -5;
+	}
 	if (sys4(137, (long)&mask, (long)&info, (long)&timeout, sizeof(mask)) != SIGCHLD ||
 		info.signo != SIGCHLD || info.pid != pid)
 	{
@@ -753,7 +784,15 @@ long child_exit_checks(long by_signal, int *report)
 	}
 	report[1] = info.code;
 	report[2] = info.status;
-	return sys4(260, pid, (long)report, 0, 0);
+	// A zombie remains visible, and a late signal cannot replace its status.
+	if (sys2(129, pid, 0) || sys2(129, pid, SIGKILL)) return -10;
+	long waited = sys4(260, pid, (long)report, 0, 0);
+	if (waited == pid)
+	{
+		if (sys2(129, pid, 0) != -3 || sys2(129, pid, SIGKILL) != -3) return -6; // ESRCH
+		if (sys4(260, pid, 0, 1, 0) != -10) return -7; // WNOHANG, ECHILD
+	}
+	return waited;
 }
 
 typedef int (*thread_fork_create_fn)(unsigned long *, const void *,

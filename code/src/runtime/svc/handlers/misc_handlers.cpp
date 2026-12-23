@@ -755,7 +755,7 @@ int64_t sysRaiseSignal(SyscallContext &ctx, uint32_t syscall)
 	}
 	const bool local = syscall == kSysTkill || first == static_cast<int32_t>(ctx.pid) ||
 		(syscall == kSysKill && first == 0);
-	if (local)
+	if (local || (syscall == kSysKill && first > 0))
 	{
 		if (syscall == kSysKill && first == 0 && signal == threads::kKillSignalNumber)
 		{
@@ -771,7 +771,6 @@ int64_t sysRaiseSignal(SyscallContext &ctx, uint32_t syscall)
 			return *result;
 		}
 	}
-	// Asynchronous dispatch to unblocked threads is currently limited to child state changes.
 	ctx.degrade("general asynchronous or cross-process signals are not delivered");
 	return 0;
 }
