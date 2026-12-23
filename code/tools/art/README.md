@@ -2628,11 +2628,10 @@ instance rejects the request with `InvalidArgument`.
 `RuntimeInstance::resolvePackageContext()` requests the original package
 Context from ART. This can start a deferred session. The object stays rooted
 in JavaWorld independently of the Application. A session without the object
-returns `NotFound`, including a metadata-only instance. Backends that do not
-implement the operation return `Unsupported` without faulting the session.
-A faulted instance returns
-`InvalidArgument`. Rebuild the worker DEX and installed helper JAR together
-with the runtime before using this request.
+returns `NotFound`, including a metadata-only instance. Every managed backend
+must implement `packageContext()`. A backend error faults the instance and
+subsequent calls return `InvalidArgument`. Use matching builds of the runtime,
+worker DEX and installed helper JAR.
 
 For a manual one-shot launch with `--exec`, append the helper to both boot
 paths yourself. `org.duckdroid.art.HostAppProcess` takes seven arguments in order.

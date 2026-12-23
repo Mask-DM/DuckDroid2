@@ -353,7 +353,7 @@ Worker 在运行实例销毁后、结束状态前向标准错误写入一条 `in
 
 命令行的 [`--installed-art --art-bind-only`](../code/tools/art/README.md#bind-an-installed-package-before-creating-its-application) 在创建包 Context 和初始化 Instrumentation 后提供 Java 会话。它核对当前 ActivityThread、包名和空 Application，使用包加载器解析类。`context` 返回空引用。该入口不调用 `makeApplicationInner`、`attachBaseContext` 和 `onCreate`。创建包加载器仍可能执行清单指定的 AppComponentFactory。与 `--init-so --art-on-demand` 合用时，首次远程请求才触发绑定。没有远程请求时，参数日志只能证明选择了模式，实际完成标志为 `DUCK_ART_BIND_ONLY_OK`。MCP 的 `entry=library` 仍独立加载 DEX。
 
-安装态 ART 的 `package-context` 请求返回绑定时创建的原始 `ContextImpl`。C++ 的 `RuntimeInstance::resolvePackageContext()` 可触发延迟启动，成功时返回当前 JavaWorld 的对象地址。运行实例在回收时保留这个对象，重复查询校验对象身份。启用运行时加载器后还会核对包加载器。会话没有包对象时返回 `NotFound`，后端未实现查询时返回 `Unsupported` 并保持实例可用，实例无法接受调用时返回 `InvalidArgument`。仅有安装元数据时也返回 `NotFound`。
+安装态 ART 的 `package-context` 请求返回绑定时创建的原始 `ContextImpl`。C++ 的 `RuntimeInstance::resolvePackageContext()` 可触发延迟启动，成功时返回当前 JavaWorld 的对象地址。运行实例在回收时保留这个对象，重复查询校验对象身份。启用运行时加载器后还会核对包加载器。所有托管后端都必须实现 `packageContext()`。没有绑定包的会话和仅有安装元数据的实例查询时返回 `NotFound`。后端查询失败时，运行实例返回原始错误并进入故障状态，后续调用返回 `InvalidArgument`。
 
 仅绑定时，包 Context 可以查询包名和 ApplicationInfo，`getApplicationContext()` 与 `ActivityThread.currentApplication()` 均为空。应用创建后仍可单独取得原始包 Context。`resolveApplicationContext()`、`readApplicationIdentity()` 和应用自己的静态字段保持各自的语义。仅绑定会话查询包 Context 不触发后续生命周期回调。
 

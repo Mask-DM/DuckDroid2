@@ -63,6 +63,7 @@ struct CollectionBackend : ManagedCodeBackend
 	Result<ManagedValue> call(std::string_view, std::string_view, std::string_view, std::optional<uint64_t>,
 		std::span<const ManagedValue>) override { return Error{ ErrorCode::Unsupported, "unexpected call" }; }
 	Result<ManagedValue> applicationContext() override { return ManagedValue{}; }
+	Result<ManagedValue> packageContext() override { return ManagedValue{}; }
 };
 
 void checkCollectionReferences()
@@ -957,12 +958,19 @@ void checkPackageContext()
 		JavaWorld world(memory, clock);
 		CHECK_RESULT(world.initialize());
 		CHECK_EQ(world.managedPackageContext().value(), 0U);
+		struct RejectingBackend final : CollectionBackend
+		{
+			Result<ManagedValue> packageContext() override
+			{
+				return Error{ ErrorCode::Unsupported, "package context request rejected" };
+			}
+		};
 		bool stopped = false;
-		CHECK_RESULT(world.installManagedCode(std::make_shared<CollectionBackend>(), [&] { stopped = true; }));
-		const auto unsupported = world.managedPackageContext();
-		CHECK(!unsupported.ok() && unsupported.error().code == ErrorCode::Unsupported);
-		CHECK(!stopped && !world.takeManagedCodeError());
-		CHECK_RESULT(world.managedApplicationContext());
+		CHECK_RESULT(world.installManagedCode(std::make_shared<RejectingBackend>(), [&] { stopped = true; }));
+		const auto result = world.managedPackageContext();
+		const auto fault = world.takeManagedCodeError();
+		CHECK(!result.ok() && result.error().code == ErrorCode::Unsupported);
+		CHECK(stopped && fault && fault->code == ErrorCode::Unsupported);
 	}
 
 	for (const bool scoped : { false, true })

@@ -1755,14 +1755,7 @@ Result<uint64_t> JavaWorld::managedPackageContext()
 {
 	if (!managed_code_) return uint64_t{ 0 };
 	auto value = managed_code_->packageContext();
-	if (!value.ok())
-	{
-		// An older backend may lack this optional request. Do not stop a
-		// healthy session. Losing support for an existing root is a fault.
-		if (!managed_package_context_ && value.error().code == ErrorCode::Unsupported)
-			return value.error();
-		return managedError(value.error());
-	}
+	if (!value.ok()) return managedError(value.error());
 	if (!managed_package_context_ && std::holds_alternative<std::monostate>(value.value()))
 		return uint64_t{ 0 };
 	const auto *context = std::get_if<ManagedObject>(&value.value());
