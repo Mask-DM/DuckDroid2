@@ -21,7 +21,7 @@ DuckDroid2 是运行在 **x86_64 Linux** 上的 Android 15 ARM64 用户态模拟
 | SO 通过 JNI 读取 Java 运行时数据 | [独立 ART 与 DEX](code/tools/art/README.md#run-the-arm64-jni-fixture-locally) | 由 SO 发起方法调用和字段读取，核对 Java 对象身份、返回值和修改结果。无需应用安装记录 |
 | 单独初始化 SO | [duckemu_worker --init-so](code/tools/art/README.md#direct-arm64-so-initialization) | 加载、依赖、构造函数和适用的 JNI 初始化结果 |
 | 部署系统后模拟安装 APK | [MCP 安装入口](code/tools/mcp/README.md) | Android 路径、所选库（如有）、复用状态、Application 身份 |
-| 在创建 Application 前绑定已安装包 | [`duckemu_worker --installed-art --art-bind-only`](code/tools/art/README.md#bind-an-installed-package-before-creating-its-application) | 可在 `--init-so` 中使用包加载器和 ActivityThread，应用 Context 仍为空 |
+| 在创建 Application 前绑定已安装包 | [`duckemu_worker --installed-art --art-bind-only`](code/tools/art/README.md#bind-an-installed-package-before-creating-its-application) | 可查询原始包 `ContextImpl`、包加载器和 ActivityThread。此时尚无 Application |
 | 按 APK 声明启动 Application | [duckemu_mcp --installed-art](code/tools/art/README.md#inspect-an-installed-application-through-mcp) | 可按运行实例查询进度、异常、Context、执行故障及资源占用 |
 | 启动用户态可执行文件 | [duckemu_worker --exec](code/tools/art/README.md#start-an-arm64-executable-on-the-host) | 客体进程的执行和结束状态 |
 | 核对配合测试的真机应用 | [ADB 初始化工具](code/tools/adb/android_so_initialize.py) | 由应用声明的 Instrumentation 返回的指定库初始化回执 |
@@ -79,7 +79,7 @@ build/duckemu_worker --init-so --strict-jni --app "$PACKAGE" \
   --library "$SO" --dex-loader "$DEX_OR_APK"
 ```
 
-`dex_files` 统计各加载器已验证的 DEX 条目，`dex_classes` 和 `boot_api_classes` 分别统计引入的 DEX 类和 libcore 公开类。初始化诊断 `jni_requests` 提供类名、成员、签名、线程和加载器。`DUCKEMU_JNI_TRACE=1` 可记录注册签名。见[声明解析范围](docs/runtime-contract.md#apk-类声明与-jni-注册)。
+`dex_files` 统计各加载器已验证的 DEX 条目，`dex_classes` 和 `boot_api_classes` 分别统计引入的 DEX 类和 libcore 公开类。初始化诊断 `jni_requests` 提供类名、成员、签名、线程和加载器。`DUCKEMU_JNI_TRACE=1` 可记录注册签名，并用 `returned_null=true` 标明成功返回空引用的 Java 调用和字段读取。见[声明解析范围](docs/runtime-contract.md#apk-类声明与-jni-注册)。
 
 独立 x86_64 ART 默认使用 7 个引导 JAR。准备阶段可加 `--framework` 解析框架类，或使用 [`--framework-jni`](code/tools/art/README.md#register-framework-jni-on-x86_64) 加载 Android 15 框架原生方法并导出只读属性快照。两种模式均不创建应用 Context。需要应用生命周期时使用 ARM64 安装态入口。
 

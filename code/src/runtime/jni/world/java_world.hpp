@@ -169,6 +169,7 @@ class JavaWorld
 	Result<ManagedValue> callbackException(uint64_t object) const;
 	// Guest object for the prepared Android archive Context, or 0 without a context.
 	Result<uint64_t> managedApplicationContext();
+	Result<uint64_t> managedPackageContext();
 	// Read the current Application's getters without retaining guest strings.
 	Result<ApplicationIdentity> readApplicationIdentity(uint64_t expected_context,
 		std::string_view permission = {}, std::string_view provider_authority = {});
@@ -381,7 +382,7 @@ class JavaWorld
 	[[nodiscard]] uint64_t qualifier(uint64_t klass) const;
 	[[nodiscard]] bool knownLoader(uint64_t id) const;
 	Result<void> ensureManagedLoader(uint64_t id);
-	Result<void> verifyContext(const ManagedObject &remote, uint64_t previous, std::string_view base);
+	Result<uint64_t> verifyContext(const ManagedObject &remote, uint64_t previous, std::string_view base);
 	Result<ManagedObject> contextLoader(const ManagedObject &context);
 	Result<std::optional<ProviderIdentity>> resolveProvider(uint64_t receiver, std::string_view authority);
 	Result<uint64_t> importObject(const ManagedObject &remote, bool exception);
@@ -430,6 +431,7 @@ class JavaWorld
 	std::unordered_map<uint64_t, uint64_t> managed_objects_;
 	uint64_t managed_application_ = 0;
 	uint64_t managed_context_ = 0;
+	uint64_t managed_package_context_ = 0;
 	uint64_t last_retirements_ = 0;
 	size_t collection_threshold_ = kManagedReleaseBatch;
 	std::vector<uint64_t> free_object_records_;

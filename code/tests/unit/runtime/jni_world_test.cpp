@@ -910,6 +910,132 @@ void checkRuntimeLoaders()
 	CHECK_EQ(world.javaUsage().class_loaders.back().objects, 0U);
 }
 
+void checkPackageContext()
+{
+	struct Backend final : CollectionBackend
+	{
+		bool scoped = false;
+		ManagedValue package;
+		ManagedValue application;
+		ManagedObject loader{ 2, "dalvik/system/PathClassLoader", std::nullopt, 0, 1 };
+
+		bool runtimeLoadersEnabled() const override { return scoped; }
+		Result<ManagedValue> packageContext() override { return package; }
+		Result<ManagedValue> applicationContext() override { return application; }
+		Result<std::optional<std::string>> lookupClass(std::string_view name) override
+		{
+			if (scoped)
+			{
+				if (!name.starts_with("0:")) return std::optional<std::string>{};
+				name.remove_prefix(2);
+			}
+			if (name == "fixture/App") return std::optional<std::string>{ "android/app/Application" };
+			if (name == "android/app/Application" || name == "android/app/ContextImpl")
+				return std::optional<std::string>{ "android/content/Context" };
+			if (name == "android/content/Context" || name == "dalvik/system/PathClassLoader")
+				return std::optional<std::string>{ "java/lang/Object" };
+			return std::optional<std::string>{};
+		}
+		Result<ManagedValue> call(std::string_view owner, std::string_view name, std::string_view signature,
+			std::optional<uint64_t> receiver, std::span<const ManagedValue> args) override
+		{
+			CHECK(owner == "android/content/Context" && args.empty());
+			if (name == "getApplicationContext")
+			{
+				CHECK(receiver == 3 && signature == "()Landroid/content/Context;");
+				return application;
+			}
+			CHECK(scoped && (receiver == 1 || receiver == 3));
+			CHECK(name == "getClassLoader" && signature == "()Ljava/lang/ClassLoader;");
+			return ManagedValue{ loader };
+		}
+	};
+
+	RuntimeClock clock;
+	{
+		RuntimeMemory memory;
+		JavaWorld world(memory, clock);
+		CHECK_RESULT(world.initialize());
+		CHECK_EQ(world.managedPackageContext().value(), 0U);
+		bool stopped = false;
+		CHECK_RESULT(world.installManagedCode(std::make_shared<CollectionBackend>(), [&] { stopped = true; }));
+		const auto unsupported = world.managedPackageContext();
+		CHECK(!unsupported.ok() && unsupported.error().code == ErrorCode::Unsupported);
+		CHECK(!stopped && !world.takeManagedCodeError());
+		CHECK_RESULT(world.managedApplicationContext());
+	}
+
+	for (const bool scoped : { false, true })
+	{
+		RuntimeMemory memory;
+		JavaWorld world(memory, clock);
+		CHECK_RESULT(world.initialize());
+		auto backend = std::make_shared<Backend>();
+		backend->scoped = scoped;
+		CHECK_RESULT(world.installManagedCode(backend, {}));
+		CHECK_EQ(world.managedPackageContext().value(), 0U);
+		CHECK(!world.takeManagedCodeError());
+
+		const ManagedObject package{ 1, "android/app/ContextImpl" };
+		const auto reject = [&](ManagedValue value) {
+			backend->package = std::move(value);
+			const auto result = world.managedPackageContext();
+			const auto error = world.takeManagedCodeError();
+			CHECK(!result.ok() && error && error->code == result.error().code);
+		};
+		reject(uint64_t{ 1 });
+		reject(ManagedObject{ 0, package.descriptor });
+		reject(ManagedObject{ 1, package.descriptor, 0 });
+		reject(ManagedObject{ 1, "java/lang/Object" });
+		reject(ManagedObject{ 1, "android/app/Application" });
+		reject(ManagedObject{ 1, "fixture/App" });
+		if (scoped)
+		{
+			backend->loader.represented_loader = 2;
+			reject(package);
+			backend->loader.represented_loader = 1;
+			backend->loader.id = package.id;
+			reject(package);
+			backend->loader.id = 2;
+		}
+		CHECK_EQ(world.javaUsage().imported_objects, 0U);
+
+		backend->package = package;
+		const auto bound = requireId(world.managedPackageContext());
+		CHECK(world.descriptorOfClass(world.classOf(bound)) == package.descriptor);
+		CHECK_EQ(world.managedApplicationContext().value(), 0U);
+		CHECK(!world.javaUsage().application);
+		if (scoped) CHECK(world.javaUsage().class_loaders.at(1).object_id == backend->loader.id);
+
+		// A package Context is a root even before the first Application lookup succeeds.
+		RefTable refs(memory, world.arena());
+		requireId(world.importCallbackArgument(ManagedObject{ 4, "java/lang/Object" }, ValueKind::Object));
+		CHECK_RESULT(world.collectManaged(refs, {}));
+		CHECK((backend->released == std::vector<uint64_t>{ 4 }));
+		CHECK_EQ(requireId(world.managedPackageContext()), bound);
+
+		backend->application = ManagedObject{ 3, "android/app/Application" };
+		const auto application = requireId(world.managedApplicationContext());
+		CHECK(application != bound);
+		if (scoped)
+		{
+			const auto usage = world.javaUsage();
+			CHECK(usage.application && usage.application->object_id == 3 && usage.application->context_object_id == 3);
+			backend->loader.id = 5;
+			reject(package);
+			backend->loader.id = 2;
+		}
+		reject(ManagedObject{ 5, package.descriptor });
+		reject(ManagedValue{});
+		backend->package = package;
+		CHECK_RESULT(world.collectManaged(refs, {}));
+		CHECK((backend->released == std::vector<uint64_t>{ 4 }));
+		CHECK_EQ(requireId(world.managedPackageContext()), bound);
+		CHECK_EQ(requireId(world.managedApplicationContext()), application);
+		CHECK(!world.takeManagedCodeError());
+	}
+}
+
 void checkApplicationLoader()
 {
 	struct Backend final : CollectionBackend
@@ -1753,6 +1879,7 @@ int main()
 	checkReceiverOwnership();
 	checkReferenceGraph();
 	checkRuntimeLoaders();
+	checkPackageContext();
 	checkApplicationLoader();
 	checkApkContext(world);
 	checkDexDeclarations();

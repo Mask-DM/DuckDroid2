@@ -31,6 +31,24 @@ bool jniTraceEnabled()
 	return enabled;
 }
 
+void traceResult(JavaWorld &world, ValueKind kind, uint64_t value)
+{
+	std::fprintf(stderr, " = 0x%llx", static_cast<unsigned long long>(value));
+	if (kind == ValueKind::Object)
+	{
+		if (!value)
+		{
+			std::fputs(" returned_null=true", stderr);
+		}
+		else if (world.descriptorOfClass(world.classOf(value)) == "java/lang/String")
+		{
+			auto text = world.stringUtf8(value);
+			if (text.ok()) std::fprintf(stderr, " \"%s\"", text.value().c_str());
+		}
+	}
+	std::fputc('\n', stderr);
+}
+
 // JNI result kind by type index inside a Call group: Object, Boolean, Byte,
 // Char, Short, Int, Long, Float, Double, Void.
 constexpr ValueKind kCallKinds[] = {
@@ -118,7 +136,7 @@ struct FieldSlot
 	ValueKind kind = ValueKind::Object;
 };
 
-const char *invalidFieldReceiver(uint64_t handle, uint64_t receiver, bool expects_class)
+const char *invalidReceiver(uint64_t handle, uint64_t receiver, bool expects_class)
 {
 	if (!handle) return expects_class ? "null-class" : "null-receiver";
 	return receiver && expects_class ? "invalid-class" : "invalid-reference";
@@ -797,68 +815,42 @@ int64_t JniState::dispatchEnv(uint32_t slot, HostCallArgs &args)
 
 	case JniSlotGetMethodID:
 	case JniSlotGetStaticMethodID:
-	{
-		const bool is_static = slot == JniSlotGetStaticMethodID;
-		const uint64_t klass = refs_.resolve(thread_key, args.x[1]);
-		auto name = readUtf8(args.x[2]);
-		auto signature = readUtf8(args.x[3]);
-		if (!world_->isClassObject(klass))
-		{
-			publishMissing(observer::JniEventKind::MissingClass, {}, name.ok() ? name.value() : "",
-				signature.ok() ? signature.value() : "", slot, tid);
-			return 0;
-		}
-		if (!name.ok() || !signature.ok())
-		{
-			publishMissing(observer::JniEventKind::MissingMethod,
-				std::string(world_->descriptorOfClass(klass)), {}, {}, slot, tid, {}, world_->definingLoader(klass));
-			return 0;
-		}
-		auto resolved = world_->resolveMethod(klass, name.value(), signature.value(), is_static);
-		if (!resolved.ok())
-		{
-			return 0;
-		}
-		const uint64_t method = resolved.value();
-		if (method == 0)
-		{
-			publishMissing(observer::JniEventKind::MissingMethod,
-				std::string(world_->descriptorOfClass(klass)), name.value(), signature.value(), slot, tid, {}, world_->definingLoader(klass));
-			return 0;
-		}
-		return static_cast<int64_t>(method);
-	}
-
 	case JniSlotGetFieldID:
 	case JniSlotGetStaticFieldID:
 	{
-		const bool is_static = slot == JniSlotGetStaticFieldID;
+		using observer::JniEventKind;
+		const bool method = slot == JniSlotGetMethodID || slot == JniSlotGetStaticMethodID;
+		const bool is_static = slot == JniSlotGetStaticMethodID || slot == JniSlotGetStaticFieldID;
+		const auto missing = method ? JniEventKind::MissingMethod : JniEventKind::MissingField;
 		const uint64_t klass = refs_.resolve(thread_key, args.x[1]);
 		auto name = readUtf8(args.x[2]);
 		auto signature = readUtf8(args.x[3]);
 		const bool valid_class = world_->isClassObject(klass);
 		if (!valid_class || !name.ok() || !signature.ok())
 		{
-			const char *reason = !valid_class ? invalidFieldReceiver(args.x[1], klass, true) :
+			const char *reason = !valid_class ? invalidReceiver(args.x[1], klass, true) :
 				!name.ok() ? "invalid-name" : "invalid-signature";
-			publishMissing(valid_class ? observer::JniEventKind::MissingField : observer::JniEventKind::MissingClass,
+			publishMissing(valid_class ? missing : JniEventKind::MissingClass,
 				std::string(world_->descriptorOfClass(klass)), name.ok() ? name.value() : "",
 				signature.ok() ? signature.value() : "", slot, tid, reason, world_->definingLoader(klass));
 			return 0;
 		}
-		auto resolved = world_->resolveField(klass, name.value(), signature.value(), is_static);
-		if (!resolved.ok())
+		auto resolved = method ? world_->resolveMethod(klass, name.value(), signature.value(), is_static)
+							   : world_->resolveField(klass, name.value(), signature.value(), is_static);
+		if (!resolved.ok()) return 0;
+		if (!resolved.value())
 		{
-			return 0;
+			const char *reason = method ? "method-not-found" : "field-not-found";
+			if (method)
+			{
+				MethodSignature parsed;
+				if (name.value().empty()) reason = "invalid-name";
+				else if (!parseMethodSignature(signature.value(), &parsed)) reason = "invalid-signature";
+			}
+			publishMissing(missing, std::string(world_->descriptorOfClass(klass)), name.value(),
+				signature.value(), slot, tid, reason, world_->definingLoader(klass));
 		}
-		const uint64_t field = resolved.value();
-		if (field == 0)
-		{
-			publishMissing(observer::JniEventKind::MissingField, std::string(world_->descriptorOfClass(klass)),
-				name.value(), signature.value(), slot, tid, "field-not-found", world_->definingLoader(klass));
-			return 0;
-		}
-		return static_cast<int64_t>(field);
+		return static_cast<int64_t>(resolved.value());
 	}
 
 	case JniSlotNewStringUTF:
@@ -1043,7 +1035,7 @@ int64_t JniState::throwNew(HostCallArgs &args)
 	if (!ctor.value())
 	{
 		publishMissing(observer::JniEventKind::MissingMethod, std::string(world_->descriptorOfClass(klass)),
-			"<init>", signature, JniSlotThrowNew, args.tid, {}, world_->definingLoader(klass));
+			"<init>", signature, JniSlotThrowNew, args.tid, "method-not-found", world_->definingLoader(klass));
 		return kJniErr;
 	}
 
@@ -1156,10 +1148,20 @@ int64_t JniState::callMethod(uint32_t slot, HostCallArgs &args)
 		return 0;
 	}
 	args.return_fp = isFloating(decoded.result);
-	if (record == nullptr || record->managed_constructor || record->is_static != decoded.is_static ||
-		record->parsed.result != decoded.result)
+	const uint64_t receiver_handle = args.x[1];
+	const uint64_t receiver_object = refs_.resolve(args.thread_pointer, receiver_handle);
+	const auto receiver_class = decoded.is_static ? receiver_object : world_->classOf(receiver_object);
+	const char *reason = nullptr;
+	if (!record) reason = args.x[2] ? "invalid-method-id" : "null-method-id";
+	else if (record->managed_constructor) reason = "managed-constructor";
+	else if (record->is_static != decoded.is_static) reason = "static-mismatch";
+	else if (record->parsed.result != decoded.result) reason = "type-mismatch";
+	if (reason)
 	{
-		publishMissing(observer::JniEventKind::MissingMethod, {}, {}, {}, slot, args.tid);
+		const auto owner = record ? record->class_object : receiver_class;
+		publishMissing(observer::JniEventKind::MissingMethod, std::string(world_->descriptorOfClass(owner)),
+			record ? record->name : "", record ? record->signature : "",
+			slot, args.tid, reason, world_->definingLoader(owner));
 		return 0;
 	}
 
@@ -1175,9 +1177,6 @@ int64_t JniState::callMethod(uint32_t slot, HostCallArgs &args)
 	std::vector<uint64_t> resolved = raw_args.value();
 	if (!resolveArguments(*record, resolved, slot, args)) return 0;
 
-	const uint64_t receiver_handle = args.x[1];
-	const uint64_t receiver_object = refs_.resolve(args.thread_pointer, receiver_handle);
-	const auto receiver_class = decoded.is_static ? receiver_object : world_->classOf(receiver_object);
 	if (!world_->isAssignableFrom(record->class_object, receiver_class))
 	{
 		publishMissing(observer::JniEventKind::MissingMethod,
@@ -1276,21 +1275,7 @@ int64_t JniState::callMethod(uint32_t slot, HostCallArgs &args)
 		return 0;
 	}
 	uint64_t result = called.value();
-	if (trace)
-	{
-		std::fprintf(stderr, " = 0x%llx",
-			static_cast<unsigned long long>(result));
-		if (decoded.result == ValueKind::Object && result != 0 &&
-			world_->descriptorOfClass(world_->classOf(result)) == "java/lang/String")
-		{
-			auto text = world_->stringUtf8(result);
-			if (text.ok())
-			{
-				std::fprintf(stderr, " \"%s\"", text.value().c_str());
-			}
-		}
-		std::fprintf(stderr, "\n");
-	}
+	if (trace) traceResult(*world_, decoded.result, result);
 	if (decoded.result == ValueKind::Object && result != 0)
 	{
 		auto handle = newLocal(args.thread_pointer, result);
@@ -1321,7 +1306,7 @@ int64_t JniState::accessField(uint32_t slot, HostCallArgs &args)
 	const char *reason = nullptr;
 	if (!record) reason = args.x[2] ? "invalid-field-id" : "null-field-id";
 	else if (!world_->isClassObject(target_class))
-		reason = invalidFieldReceiver(args.x[1], receiver, decoded.is_static);
+		reason = invalidReceiver(args.x[1], receiver, decoded.is_static);
 	else if (record->is_static != decoded.is_static) reason = "static-mismatch";
 	else if (record->kind != decoded.kind) reason = "type-mismatch";
 	else if (!world_->isAssignableFrom(record->class_object, target_class)) reason = "class-mismatch";
@@ -1378,19 +1363,9 @@ int64_t JniState::accessField(uint32_t slot, HostCallArgs &args)
 	}
 	if (jniTraceEnabled())
 	{
-		std::fprintf(stderr, "jni-field-get tid=%u %s.%s = 0x%llx", args.tid,
-			std::string(world_->descriptorOfClass(target_class)).c_str(),
-			record->name.c_str(), static_cast<unsigned long long>(value.value()));
-		if (decoded.kind == ValueKind::Object && value.value() != 0 &&
-			world_->descriptorOfClass(world_->classOf(value.value())) == "java/lang/String")
-		{
-			auto text = world_->stringUtf8(value.value());
-			if (text.ok())
-			{
-				std::fprintf(stderr, " \"%s\"", text.value().c_str());
-			}
-		}
-		std::fprintf(stderr, "\n");
+		std::fprintf(stderr, "jni-field-get tid=%u %s.%s", args.tid,
+			std::string(world_->descriptorOfClass(target_class)).c_str(), record->name.c_str());
+		traceResult(*world_, decoded.kind, value.value());
 	}
 	if (decoded.kind == ValueKind::Object)
 	{
@@ -1409,11 +1384,16 @@ int64_t JniState::newObject(uint32_t slot, HostCallArgs &args)
 		return 0;
 	}
 	const MethodRecord *record = world_->method(args.x[2]);
-	if (record == nullptr || record->is_static || record->class_object != klass ||
-		record->name != "<init>" || record->parsed.result != ValueKind::Void)
+	const char *reason = nullptr;
+	if (!record) reason = args.x[2] ? "invalid-method-id" : "null-method-id";
+	else if (record->is_static) reason = "static-mismatch";
+	else if (record->class_object != klass) reason = "class-mismatch";
+	else if (record->name != "<init>" || record->parsed.result != ValueKind::Void) reason = "invalid-constructor";
+	if (reason)
 	{
-		publishMissing(observer::JniEventKind::MissingMethod,
-			std::string(world_->descriptorOfClass(klass)), {}, {}, slot, args.tid, {}, world_->definingLoader(klass));
+		publishMissing(observer::JniEventKind::MissingMethod, std::string(world_->descriptorOfClass(klass)),
+			record ? record->name : "", record ? record->signature : "",
+			slot, args.tid, reason, world_->definingLoader(klass));
 		return 0;
 	}
 

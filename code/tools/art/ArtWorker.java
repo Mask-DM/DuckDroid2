@@ -171,7 +171,7 @@ public final class ArtWorker {
                 throw new UnsupportedOperationException("Unsupported Application class loader");
             }
         }
-        return new Session(primary, application, null, discover);
+        return new Session(primary, application, null, discover, packageContext, java.util.Collections.emptyMap());
     }
 
     private static final ThreadLocal<Channel> ACTIVE_BRIDGE = new ThreadLocal<>();
@@ -544,6 +544,8 @@ public final class ArtWorker {
     static final class Session {
         private final Loaders loaders;
         private final Object context;
+        // Package binding creates this ContextImpl before the Application exists.
+        private final android.content.Context packageContext;
         // Only the host can supply these field handles and their exact receivers.
         private final Map<Field, Object> bindingFields;
         private final Map<Object, Long> ids = new IdentityHashMap<>();
@@ -559,13 +561,14 @@ public final class ArtWorker {
         };
 
         Session(ClassLoader loader, Object context, ClassLoader sibling, boolean discover) {
-            this(loader, context, sibling, discover, java.util.Collections.emptyMap());
+            this(loader, context, sibling, discover, null, java.util.Collections.emptyMap());
         }
 
         Session(ClassLoader loader, Object context, ClassLoader sibling, boolean discover,
-                Map<Field, Object> bindingFields) {
+                android.content.Context packageContext, Map<Field, Object> bindingFields) {
             this.loaders = new Loaders(loader, sibling, discover);
             this.context = context;
+            this.packageContext = packageContext;
             this.bindingFields = bindingFields;
         }
 
@@ -633,6 +636,9 @@ public final class ArtWorker {
             }
             if (operation.equals("context") && fields.length == 1) {
                 return valueResponse(Object.class, context);
+            }
+            if (operation.equals("package-context") && fields.length == 1) {
+                return valueResponse(Object.class, packageContext);
             }
             if (operation.equals("bind") && fields.length == 5) {
                 Channel channel = ACTIVE_BRIDGE.get();

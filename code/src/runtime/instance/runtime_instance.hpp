@@ -306,6 +306,9 @@ class RuntimeInstance
 	// Resolve this instance's Context for a registered native argument. A
 	// managed lookup may start deferred ART. Missing context returns NotFound.
 	[[nodiscard]] Result<uint64_t> resolveApplicationContext();
+	// Original ART package Context, also available at bind-only. May start
+	// deferred ART. NotFound without a bound package; no local APK fallback.
+	[[nodiscard]] Result<uint64_t> resolvePackageContext();
 	// Requires the same live ART object returned by resolveApplicationContext().
 	// Optional checks use this Context's checkSelfPermission and PackageManager.
 	// A null provider result is a successful lookup with no provider identity.

@@ -337,6 +337,7 @@ JNI 方法 ID 可以由本地对象和同类的 ART 对象共用。JavaWorld 根
 - `Method.getParameterTypes`、`Method.getReturnType` 和 `Field.getType` 通过声明类的加载器解析签名中的类型。`getDeclaredMethod` 按参数类身份匹配。缺少类型定义时报告失败。
 - `GetMethodID` 和 `GetFieldID` 读取类型、签名和静态标志。`RegisterNatives` 对 DEX 成员要求匹配名称、完整签名及 `ACC_NATIVE`，并保留已取得的方法 ID。声明不会执行 Java 方法、运行类初始化、构造对象或生成字段值。调用无实现的方法有 JNI 诊断，读取或写入这类字段及分配对象会报告 `Unsupported`。
 - `dex_files` 按加载器累加成功校验过的 DEX 条目数，`dex_classes`、`boot_api_classes` 统计引入当前地址空间的两类声明。计数通过 `JavaUsage`、Worker 初始化结果和适用的 MCP `include_java` 返回。`imported_classes` 继续表示 ART 引入的类。`DUCKEMU_JNI_TRACE=1` 在每次成功注册后输出 `jni-bind`、线程号和请求签名。注册数量不能证明特定方法已成功执行。
+- 开启 JNI 跟踪后，`jni-call` 和 `jni-field-get` 的对象结果为空时附带 `returned_null=true`。原始类型零值、方法未命中及抛出异常不带该标记。正常空引用不会产生额外的严格 JNI 诊断。方法查找或调用失败时，结合 `slot`、`reason` 和已知签名区分成员缺失、无效方法 ID、静态属性或返回类型不匹配。
 
 Worker 在运行实例销毁后、结束状态前向标准错误写入一条 `init-so: jni_requests=` JSON。`total` 为失败事件数，`entries` 最多保留前 4 条，长度预算为 3,800 字节，`omitted` 表示省略数量。`class`、`name`、`signature`、`reason` 的原始上限分别是 128、96、160、48 字节。发生截断或无效编码替换时 `truncated` 为真。`loader_id` 在类查找失败时标识发起查找的加载器，在已知目标类的成员查找失败时标识目标类的定义加载器。未知值为 `null`。空类导致的注册失败没有可核实的定义加载器。
 
@@ -351,6 +352,10 @@ Worker 在运行实例销毁后、结束状态前向标准错误写入一条 `in
 应用启动时，[HostAppProcess](../code/tools/art/host_app/HostAppProcess.java) 解析已安装 APK，在创建应用类加载器和 Context 前将清单中的目标 SDK 传给 ART，通过 `VMRuntime` 回读并核对包管理器的响应。启动参数 `-Xtarget-sdk-version:35` 只用于引导阶段。`--installed-art` 的各入口都要求显式提供的 `ro.build.version.sdk` 等于 35。未指定该属性时使用默认设备值。DEX-only 路径不绑定 Application。
 
 命令行的 [`--installed-art --art-bind-only`](../code/tools/art/README.md#bind-an-installed-package-before-creating-its-application) 在创建包 Context 和初始化 Instrumentation 后提供 Java 会话。它核对当前 ActivityThread、包名和空 Application，使用包加载器解析类。`context` 返回空引用。该入口不调用 `makeApplicationInner`、`attachBaseContext` 和 `onCreate`。创建包加载器仍可能执行清单指定的 AppComponentFactory。与 `--init-so --art-on-demand` 合用时，首次远程请求才触发绑定。没有远程请求时，参数日志只能证明选择了模式，实际完成标志为 `DUCK_ART_BIND_ONLY_OK`。MCP 的 `entry=library` 仍独立加载 DEX。
+
+安装态 ART 的 `package-context` 请求返回绑定时创建的原始 `ContextImpl`。C++ 的 `RuntimeInstance::resolvePackageContext()` 可触发延迟启动，成功时返回当前 JavaWorld 的对象地址。运行实例在回收时保留这个对象，重复查询校验对象身份。启用运行时加载器后还会核对包加载器。会话没有包对象时返回 `NotFound`，后端未实现查询时返回 `Unsupported` 并保持实例可用，实例无法接受调用时返回 `InvalidArgument`。仅有安装元数据时也返回 `NotFound`。
+
+仅绑定时，包 Context 可以查询包名和 ApplicationInfo，`getApplicationContext()` 与 `ActivityThread.currentApplication()` 均为空。应用创建后仍可单独取得原始包 Context。`resolveApplicationContext()`、`readApplicationIdentity()` 和应用自己的静态字段保持各自的语义。仅绑定会话查询包 Context 不触发后续生命周期回调。
 
 仅该绑定入口允许读取框架初始化时保存的四个实例字段，即 `ActivityThread.mBoundApplication` 和 `AppBindData` 的 `appInfo`、`processName`、`info`。按声明类、字段名、类型和实例标志核对。读取要求接收对象与写入该字段时的对象相同，返回当次字段值。保留的 Field 不作为反射对象提供给客体。未增加字段写入能力。
 

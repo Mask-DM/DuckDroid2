@@ -27,20 +27,20 @@ namespace
 
 constexpr std::string_view kProbe = "org/duckdroid/art/Probe";
 
-Result<void> checkInstalledContext(jni::ManagedCodeBackend &worker, std::string_view package)
+Result<void> checkInstalledContext(jni::ManagedCodeBackend &worker, std::string_view package, bool bind_only = false)
 {
-	auto context = worker.applicationContext();
+	auto context = bind_only ? worker.packageContext() : worker.applicationContext();
 	if (!context.ok())
 	{
 		return context.error();
 	}
-	const auto *application = std::get_if<jni::ManagedObject>(&context.value());
-	if (application == nullptr)
+	const auto *receiver = std::get_if<jni::ManagedObject>(&context.value());
+	if (receiver == nullptr)
 	{
-		return Error{ ErrorCode::NotFound, "installed Application context is missing" };
+		return Error{ ErrorCode::NotFound, "installed Context is missing" };
 	}
 	auto name = worker.call("android/content/Context", "getPackageName", "()Ljava/lang/String;",
-		application->id, {});
+		receiver->id, {});
 	if (!name.ok())
 	{
 		return name.error();
@@ -48,11 +48,11 @@ Result<void> checkInstalledContext(jni::ManagedCodeBackend &worker, std::string_
 	const auto *text = std::get_if<std::u16string>(&name.value());
 	if (text == nullptr || *text != std::u16string(package.begin(), package.end()))
 	{
-		return Error{ ErrorCode::InvalidArgument, "installed Application package does not match" };
+		return Error{ ErrorCode::InvalidArgument, "installed Context package does not match" };
 	}
 
 	auto info = worker.call("android/content/Context", "getApplicationInfo",
-		"()Landroid/content/pm/ApplicationInfo;", application->id, {});
+		"()Landroid/content/pm/ApplicationInfo;", receiver->id, {});
 	if (!info.ok())
 	{
 		return info.error();
@@ -147,22 +147,37 @@ int main(int argc, char **argv)
 		fixture = (executable.parent_path() / "so-runtime/libjni_art_fixture.so").string();
 	}
 	const std::vector<std::string> command(argv + first + 1, argv + argc);
-	constexpr uint64_t initialization_us = 90'000'000;
+	const bool bind_only = std::ranges::find(command, "--art-bind-only") != command.end();
+	const bool attach_only = std::ranges::find(command, "--art-attach-only") != command.end();
+	if (bind_only && (installed_package.empty() || context_so || stress))
+	{
+		std::fprintf(stderr, "--art-bind-only checks the installed package without loading a fixture\n");
+		return 2;
+	}
+	const uint64_t initialization_us = installed_package.empty() ? 90'000'000 : 240'000'000;
 	auto init = std::make_shared<Initialization>(initialization_us);
 	init->enter("art");
 	std::shared_ptr<jni::ArtStartupProfile> profile;
 	if (std::ranges::find(command, "--art-startup-timing") != command.end())
 	{
-		profile = std::make_shared<jni::ArtStartupProfile>();
+		profile = std::make_shared<jni::ArtStartupProfile>(attach_only);
 	}
+	if (attach_only && (!profile || installed_package.empty() || bind_only))
+	{
+		std::fprintf(stderr, "--art-attach-only requires a timed installed Application session\n");
+		return 2;
+	}
+	// The internal attach entry requires the parent's diagnostic channel.
+	auto diagnostics_channel = attach_only ? std::make_shared<jni::ArtDiagnostics>() : nullptr;
 	auto worker = jni::startArtProcess(command,
-		deferred ? jni::ArtStartup::OnDemand : jni::ArtStartup::Verified, init, profile);
+		deferred ? jni::ArtStartup::OnDemand : jni::ArtStartup::Verified, init, profile,
+		Initialization::defaultTimeoutUs, diagnostics_channel);
 	CHECK_RESULT(worker);
 	if (!worker.ok())
 	{
 		return test::finish("05_jni_art");
 	}
-	if (!installed_package.empty() && !after_load)
+	if (!installed_package.empty() && !after_load && !bind_only)
 	{
 		auto checked = checkInstalledContext(*worker.value(), installed_package);
 		CHECK_RESULT(checked);
@@ -190,6 +205,8 @@ int main(int argc, char **argv)
 
 	auto absent = instance.resolveApplicationContext();
 	CHECK(!absent.ok() && absent.error().code == ErrorCode::NotFound);
+	auto no_package = instance.resolvePackageContext();
+	CHECK(!no_package.ok() && no_package.error().code == ErrorCode::NotFound);
 	auto backend = instance.installManagedCode(worker.value());
 	CHECK_RESULT(backend);
 	if (!backend.ok())
@@ -197,7 +214,7 @@ int main(int argc, char **argv)
 		return test::finish("05_jni_art");
 	}
 
-	if (deferred && (installed_package.empty() || after_load))
+	if (deferred && (installed_package.empty() || after_load || bind_only))
 	{
 		const auto usage = instance.javaUsage();
 		CHECK(usage.art && usage.art->state == "deferred" && usage.art->starts == 0 && usage.art->requests == 0);
@@ -218,16 +235,37 @@ int main(int argc, char **argv)
 		CHECK_EQ(primary.registered_natives, usage.registered_natives);
 	};
 	auto verify_context = [&] {
+		auto package = instance.resolvePackageContext();
+		auto again = instance.resolvePackageContext();
+		CHECK_RESULT(package);
+		CHECK_RESULT(again);
+		CHECK(package.ok() && again.ok() && package.value() != 0 && package.value() == again.value());
 		auto first_context = instance.resolveApplicationContext();
+		if (bind_only)
+		{
+			CHECK(!first_context.ok() && first_context.error().code == ErrorCode::NotFound);
+			const auto usage = instance.javaUsage();
+			CHECK(!usage.application);
+			CHECK(usage.art && usage.art->starts == 1 && usage.art->requests > 0);
+			return;
+		}
 		if (installed_loaders) check_package_loader(instance.javaUsage());
 		auto second_context = instance.resolveApplicationContext();
 		if (installed_loaders) check_package_loader(instance.javaUsage());
 		CHECK_RESULT(first_context);
 		CHECK_RESULT(second_context);
 		CHECK(first_context.ok() && second_context.ok() && first_context.value() != 0 &&
-			first_context.value() == second_context.value());
+			first_context.value() == second_context.value() && package.ok() && package.value() != first_context.value());
 	};
 	if (!installed_package.empty() && !after_load) verify_context();
+
+	if (bind_only)
+	{
+		CHECK_RESULT(checkInstalledContext(*worker.value(), installed_package, true));
+		CHECK(!init->finish().timed_out);
+		CHECK_EQ(diagnostics.load(), 0U);
+		return test::finish("05_jni_art");
+	}
 
 	const auto pre_load = instance.javaUsage();
 	init->enter("target");
@@ -289,6 +327,11 @@ int main(int argc, char **argv)
 		CHECK_RESULT(context);
 		CHECK(context.ok() && std::holds_alternative<std::monostate>(context.value()));
 	}
+	if (installed_package.empty())
+	{
+		auto package = instance.resolvePackageContext();
+		CHECK(!package.ok() && package.error().code == ErrorCode::NotFound);
+	}
 	const auto registered = instance.registeredNativeCount();
 	CHECK_EQ(registered, context_so ? 1U : 15U);
 	auto result = instance.callRegisteredNative(kProbe, "exercise", "(I)I", {21});
@@ -306,6 +349,7 @@ int main(int argc, char **argv)
 		});
 		std::printf("\n");
 		CHECK(next && std::string_view(next) == "context_import");
+		if (attach_only) CHECK(profile->count == jni::ArtStartupProfile::markers.size());
 	}
 	CHECK_RESULT(result);
 	if (result.ok() && library.value().jni_on_load_version)
@@ -440,8 +484,8 @@ int main(int argc, char **argv)
 		// The context test retains both inputs. The runtime test retains
 		// two defining loaders and the child that delegated to the first.
 		const uint64_t loader_roots = (context_dex ? 2 : 0) + (dynamic ? 3 : 0);
-		// Installed sessions retain the Application and, when exported, its loader.
-		const uint64_t app_roots = installed_package.empty() ? 0 : installed_loaders ? 2 : 1;
+		// Installed sessions retain both Contexts and, when exported, their loader.
+		const uint64_t app_roots = installed_package.empty() ? 0 : installed_loaders ? 3 : 2;
 		const auto limit = jni::kManagedReleaseBatch + 4 + loader_roots + app_roots;
 		CHECK(retained.imported_objects <= limit);
 		CHECK(retained.released_objects >= count);
@@ -486,6 +530,8 @@ int main(int argc, char **argv)
 	CHECK(!instance.takesCalls());
 	auto faulted = instance.resolveApplicationContext();
 	CHECK(!faulted.ok() && faulted.error().code == ErrorCode::InvalidArgument);
+	auto faulted_package = instance.resolvePackageContext();
+	CHECK(!faulted_package.ok() && faulted_package.error().code == ErrorCode::InvalidArgument);
 	CHECK(!instance.callRegisteredNative(kProbe, "exercise", "(I)I", {2}).ok());
 	return test::finish("05_jni_art");
 }

@@ -249,6 +249,12 @@ class ManagedCodeBackend
 	virtual Result<ManagedValue> readField(std::string_view descriptor, std::string_view name,
 		std::string_view signature, std::optional<uint64_t> receiver) = 0;
 	virtual Result<ManagedValue> applicationContext() = 0;
+	// The original package Context exists before the Application is attached.
+	// A supported session without a package returns a null ManagedValue.
+	virtual Result<ManagedValue> packageContext()
+	{
+		return Error{ ErrorCode::Unsupported, "backend does not expose the package Context" };
+	}
 };
 
 } // namespace duckemu::runtime::jni

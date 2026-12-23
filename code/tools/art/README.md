@@ -468,7 +468,10 @@ the APK's simulated installation. `--app` supplies the guest process name.
 The worker loads Bionic and the target SO and runs its constructors and exported
 `JNI_OnLoad`. A return value of -1 reports `JNI_ERR`. Other unrecognized values
 report an unsupported JNI version. Both fail initialization. `--trace` captures guest system calls and `DUCKEMU_JNI_TRACE=1`
-logs JNI calls, successful `jni-bind` signatures and field reads.
+logs JNI calls, successful `jni-bind` signatures and field reads. A successful
+object call or field read that returns a null reference includes
+`returned_null=true`. Primitive zero, a lookup miss and an exception do
+not carry this marker. A null return alone does not fail strict JNI.
 
 For a standalone SO, pass `--init-so --app PACKAGE --library PATH --dex-loader SOURCE --strict-jni`.
 Use a regular host file containing a standard DEX or an APK, JAR or ZIP with
@@ -728,7 +731,8 @@ and a void call returns 0.
 | `call\torg/duckdroid/art/Probe\tevaluate\t(I)I\ta` | `ok\t25` |
 | `construct\torg/duckdroid/art/Probe\t(ILorg/duckdroid/art/Probe;)V\t11\tnull` | `ok\tobject:1:org/duckdroid/art/Probe` for a new session |
 | `call\torg/duckdroid/art/Probe\tevaluate\t(I)I\tffffffff` | `thrown\tobject:2:java/lang/IllegalArgumentException` after that constructor |
-| `context` | `ok\tobject:1:CLASS` for the session's Application or archive Context |
+| `context` | `ok\tobject:ID:CLASS` for the session's Application or archive Context, or `ok\tnull` |
+| `package-context` | `ok\tobject:ID:android/app/ContextImpl` for the original package Context, or `ok\tnull` |
 | `instance-method\tandroid/content/Context\tgetPackageName\t()Ljava/lang/String;` | `ok` |
 | `instance-call\tandroid/content/Context\tgetPackageName\t()Ljava/lang/String;\t1` | `ok\tstring:...` |
 | `field\tandroid/os/Build$VERSION\tSDK_INT\tI` | `ok` |
@@ -997,7 +1001,11 @@ HostAppProcess parses the package, verifies its certificates, binds
 It verifies the current thread and package and checks that
 `ActivityThread.currentApplication()` is null before serving requests through
 the package loader. The success marker is `DUCK_ART_BIND_ONLY_OK`. The ART
-`context` request returns null. This session cannot resume into attach or
+`context` request returns null. Use `package-context` for the original
+`ContextImpl`. Invoke public methods through `android/content/Context`
+with the returned object ID. For example, when the ID is 1, send
+`instance-call\tandroid/content/Context\tgetPackageName\t()Ljava/lang/String;\t1`
+using tab separators. This session cannot resume into attach or
 onCreate. Creating the package loader can run code from an AppComponentFactory.
 
 Only this mode makes four additional instance fields readable through
@@ -1038,6 +1046,7 @@ art=(build/duckemu_worker --installed-art "$BOOTCLASSPATH_FILE" --apk-install "$
      --linker-config "$ART_LINKER_CONFIG" --property-file "$AOSP_ROOT/system/build.prop"
      --low-memory --mmap-immutable-roots --init-timeout-us 90000000)
 python3 -B code/tools/mcp/apk_install_test.py --check-art "${art[@]}" --art-bind-only
+build/tests/05_jni_art --installed-package org.duckdroid.art --art-on-demand -- "${art[@]}" --art-bind-only
 python3 -B code/tools/mcp/apk_install_test.py --check-art "${art[@]}"
 python3 -B code/tools/mcp/apk_install_test.py --check-art "${art[@]}" --runtime-loaders --art-startup-timing
 
@@ -1049,6 +1058,7 @@ print(next(x["host_path"] for x in json.load(open(sys.argv[1]))["native_librarie
 probe=(build/tests/05_jni_art --installed-package org.duckdroid.art --context-so "$so")
 "${probe[@]}" -- "${art[@]}" --art-startup-timing
 "${probe[@]}" --art-on-demand -- "${art[@]}" --art-startup-timing
+"${probe[@]}" --art-on-demand -- "${art[@]}" --art-startup-timing --art-attach-only
 "${probe[@]}" --art-on-demand --context-after-load -- "${art[@]}" --art-startup-timing --runtime-loaders
 ~~~
 
@@ -1105,29 +1115,35 @@ in both tests to check the initial limit. This adds one reply from
 the flag, the order of the startup messages and the limit before Application
 creation. These expected values only control assertions.
 
-With `--art-bind-only` the test checks 38 replies, including stable
+With `--art-bind-only` the test checks 49 replies, including stable
 ActivityThread and AppBindData identities, the installed data directory, invalid
-receivers and unavailable fields. It verifies that Application and Context remain
-null before and after a DEX call through the package loader. The same
+receivers and unavailable fields. It checks the package Context while
+`context` and `getApplicationContext()` remain null. The C++ bind-only check
+verifies the package name, UID, APK path and object identity without loading
+an SO. The same
 `libjni_art_context.so` command with `--art-bind-only` should fail because
 the fixture explicitly requires a non-null Application.
 
 The default protocol test checks the runtime target before Context creation and
-135 replies including the Context's target SDK, object identity, package and
+146 replies including the Context's target SDK, object identity, package and
 storage paths, asset bytes, EOF, DEX calls, call kinds, errors, declaration
 lookups for fields, constructors, non-public methods and array signatures,
 and repeated lookups across more than 16 methods. It verifies that a fresh
 reflected Method for a private target retains its Java access checks.
 Both lifecycle tests compare the thread's Application to the Context handle.
 All three modes check package cache hits and misses, the paths and
-ApplicationInfo on LoadedApk, and the loader of the Probe class.
+ApplicationInfo on LoadedApk, and the loader of the Probe class. They also
+query the original package Context twice, release its handle, reject the
+stale handle and obtain a fresh handle for the same session.
 After Application creation, the base ContextImpl must refer back to the
 same Application, ApplicationInfo and class loader.
-With `--runtime-loaders` the test checks 145 replies. It also checks signer counts
+With `--runtime-loaders` the test checks 156 replies. It also checks signer counts
 and completion of `Application.onCreate`. The strict run expects
-`jni_on_load=0x00010006 jni_diagnostics=0 jni_registered=1`. The three
-probe commands use verified immediate startup, deferred startup with a Context
-query first, and deferred startup with the first ART request inside
+`jni_on_load=0x00010006 jni_diagnostics=0 jni_registered=1`. The installed C++ probe
+uses a 240-second initialization budget. It checks immediate startup and
+deferred startup with a Context query first. The attach probe supplies the
+internal report channel and requires the `attach_session_ready` checkpoint
+before `onCreate`. The last command defers the first ART request until
 `JNI_OnLoad`. The last mode requires both `--context-so` and `--art-on-demand`.
 It checks zero starts and requests before loading, one start after loading,
 and the package, process UID, APK path shape and repeated Context identity.
@@ -2608,6 +2624,15 @@ JavaWorld. Repeated lookups in the same session retain its identity. Access
 can start deferred ART. A standalone DEX session with a null Context returns
 `NotFound`. A metadata-only instance uses its local install Context. A faulted
 instance rejects the request with `InvalidArgument`.
+
+`RuntimeInstance::resolvePackageContext()` requests the original package
+Context from ART. This can start a deferred session. The object stays rooted
+in JavaWorld independently of the Application. A session without the object
+returns `NotFound`, including a metadata-only instance. Backends that do not
+implement the operation return `Unsupported` without faulting the session.
+A faulted instance returns
+`InvalidArgument`. Rebuild the worker DEX and installed helper JAR together
+with the runtime before using this request.
 
 For a manual one-shot launch with `--exec`, append the helper to both boot
 paths yourself. `org.duckdroid.art.HostAppProcess` takes seven arguments in order.

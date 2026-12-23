@@ -259,7 +259,28 @@ static jint check_field_access(JNIEnv *env, jclass klass)
 		(*env)->GetObjectField(env, 0, message)) return 0;
 	(*env)->SetStaticIntField(env, integer, type, 1);
 	jobject after = (*env)->GetStaticObjectField(env, integer, type);
-	return !(*env)->ExceptionCheck(env) && (*env)->IsSameObject(env, before, after);
+	if ((*env)->ExceptionCheck(env) || !(*env)->IsSameObject(env, before, after)) return 0;
+
+	// The primitive mirror's class loader and a Throwable's unset message
+	// both return null without an exception or a missing-member event.
+	jmethodID loader = (*env)->GetMethodID(env, mirror, "getClassLoader", "()Ljava/lang/ClassLoader;");
+	jmethodID ctor = (*env)->GetMethodID(env, throwable, "<init>", "(Ljava/lang/String;)V");
+	jobject error = ctor ? (*env)->NewObject(env, throwable, ctor, (jstring)0) : 0;
+	if (!loader || !error || (*env)->CallObjectMethod(env, before, loader) ||
+		(*env)->GetObjectField(env, error, message) || (*env)->ExceptionCheck(env)) return 0;
+
+	jmethodID host = (*env)->GetStaticMethodID(env, klass, "hostValue", "()I");
+	if (!host || (*env)->GetStaticMethodID(env, 0, "hostValue", "()I") ||
+		(*env)->GetMethodID(env, mirror, 0, "()I") ||
+		(*env)->GetStaticMethodID(env, klass, "hostValue", 0) ||
+		(*env)->GetStaticMethodID(env, klass, "hostValue", "(I") ||
+		(*env)->CallStaticIntMethod(env, klass, 0) ||
+		(*env)->CallStaticIntMethod(env, klass, (jmethodID)1) ||
+		(*env)->CallIntMethod(env, before, host) ||
+		(*env)->CallStaticObjectMethod(env, klass, host) ||
+		(*env)->NewObject(env, mirror, loader) ||
+		(*env)->ThrowNew(env, throwable, 0) != JNI_ERR) return 0;
+	return !(*env)->ExceptionCheck(env) && (*env)->CallStaticIntMethod(env, klass, host) == 42;
 }
 
 static jint find_declared(JNIEnv *env, jclass klass)

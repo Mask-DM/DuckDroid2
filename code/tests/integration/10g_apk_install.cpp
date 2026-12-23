@@ -520,6 +520,8 @@ int main(int argc, char **argv)
 		CHECK_RESULT(context);
 		CHECK(context.ok() && context.value() != 0 &&
 			context.value() == created.value()->apkInstallContextObject());
+		auto package = created.value()->resolvePackageContext();
+		CHECK(!package.ok() && package.error().code == ErrorCode::NotFound);
 		test::VfsProbe probe(*created.value());
 		if (!probe.initialize() || !test::prepareRawSyscalls(probe, raw_so))
 		{

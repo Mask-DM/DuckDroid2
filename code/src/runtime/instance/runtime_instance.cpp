@@ -1644,6 +1644,19 @@ Result<uint64_t> RuntimeInstance::resolveApplicationContext()
 	return context;
 }
 
+Result<uint64_t> RuntimeInstance::resolvePackageContext()
+{
+	auto execution = impl_->scheduler->lockExecution();
+	if (!takesCalls())
+		return Error{ ErrorCode::InvalidArgument, "package context requires a ready instance" };
+	auto context = impl_->jni->world().managedPackageContext();
+	if (auto error = takeManagedCodeError()) return std::move(*error);
+	if (!context.ok()) return context.error();
+	if (context.value() == 0)
+		return Error{ ErrorCode::NotFound, "no bound ART package context" };
+	return context;
+}
+
 Result<jni::ApplicationIdentity> RuntimeInstance::readApplicationIdentity(uint64_t expected_context,
 	std::string_view permission, std::string_view provider_authority)
 {

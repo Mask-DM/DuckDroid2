@@ -39,11 +39,12 @@ uint64_t call(RuntimeInstance &instance,
 	return result.value();
 }
 
-void checkFieldAccess(RuntimeInstance &instance, std::vector<observer::JniEvent> &events)
+void checkMemberAccess(RuntimeInstance &instance, std::vector<observer::JniEvent> &events)
 {
 	using enum observer::JniEventKind;
 	constexpr auto integer = "java/lang/Integer";
 	constexpr auto throwable = "java/lang/Throwable";
+	constexpr auto mirror = "java/lang/Class";
 	constexpr auto type = "Ljava/lang/Class;";
 	constexpr auto text = "Ljava/lang/String;";
 	struct Expected
@@ -72,6 +73,16 @@ void checkFieldAccess(RuntimeInstance &instance, std::vector<observer::JniEvent>
 		{ MissingField, "GetStaticObjectField", "class-mismatch", kFixtureClass, "TYPE", type },
 		{ MissingField, "GetObjectField", "null-receiver", "", "detailMessage", text },
 		{ MissingField, "SetStaticIntField", "type-mismatch", integer, "TYPE", type },
+		{ MissingClass, "GetStaticMethodID", "null-class", "", "hostValue", "()I" },
+		{ MissingMethod, "GetMethodID", "invalid-name", mirror, "", "()I" },
+		{ MissingMethod, "GetStaticMethodID", "invalid-signature", kFixtureClass, "hostValue", "" },
+		{ MissingMethod, "GetStaticMethodID", "invalid-signature", kFixtureClass, "hostValue", "(I" },
+		{ MissingMethod, "CallStaticIntMethod", "null-method-id", kFixtureClass, "", "" },
+		{ MissingMethod, "CallStaticIntMethod", "invalid-method-id", kFixtureClass, "", "" },
+		{ MissingMethod, "CallIntMethod", "static-mismatch", kFixtureClass, "hostValue", "()I" },
+		{ MissingMethod, "CallStaticObjectMethod", "type-mismatch", kFixtureClass, "hostValue", "()I" },
+		{ MissingMethod, "NewObject", "invalid-constructor", mirror, "getClassLoader", "()Ljava/lang/ClassLoader;" },
+		{ MissingMethod, "ThrowNew", "method-not-found", throwable, "<init>", "()V" },
 	};
 	events.clear();
 	const auto refs = instance.javaUsage().local_refs;
@@ -145,6 +156,10 @@ int main()
 		}
 	}
 
+	// The fixture catches the pending exception from a nested object call.
+	CHECK_EQ(call(instance, "callThrow", "()I"), 1);
+	CHECK_EQ(events.size(), 0);
+
 	// Strict misses: the JNI return is null, and the failure is observable.
 	CHECK_EQ(call(instance, "findMissing", "()I"), 1);
 	CHECK_EQ(call(instance, "findMissingMethod", "()I"), 1);
@@ -159,14 +174,16 @@ int main()
 		}
 		if (event.kind == observer::JniEventKind::MissingMethod)
 		{
-			saw_missing_method = event.name == "hostValue" && event.signature == "()J";
+			saw_missing_method = event.name == "hostValue" && event.signature == "()J" &&
+				event.class_descriptor == kFixtureClass && event.slot == jni::JniSlotGetStaticMethodID &&
+				event.reason == "method-not-found";
 		}
 	}
 	CHECK(saw_missing_class);
 	CHECK(saw_missing_method);
 	CHECK_EQ(events.size(), 2);
 
-	checkFieldAccess(instance, events);
+	checkMemberAccess(instance, events);
 
 	// A repeated registration does not increase the count. Rejected entries
 	// each emit one diagnostic and preserve the previous binding.

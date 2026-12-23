@@ -1058,6 +1058,12 @@ class ArtProcess final : public ManagedCodeBackend
 		return decodeValue(request({ "context" }));
 	}
 
+	Result<ManagedValue> packageContext() override
+	{
+		std::lock_guard lock(mutex_);
+		return decodeValue(request({ "package-context" }));
+	}
+
     private:
 	// Only non-default defining loaders qualify a descriptor. The two
 	// reserved IDs 0 and 1 can still appear in the loader hierarchy.

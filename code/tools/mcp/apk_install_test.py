@@ -601,6 +601,25 @@ def check_installed_art(command, expected_sdk, expected_heap_mib, expected_growt
         request(f"call\t{thread}\tcurrentApplication\t()Landroid/app/Application;", application)
         request(f"call\t{thread}\tcurrentPackageName\t()Ljava/lang/String;", text(config["package"]))
 
+    def package_context(handle, application, info_id, loader):
+        # The original package ContextImpl predates the Application's base Context.
+        # Invoke its public API through Context, since ContextImpl is not public.
+        original = f"object:{handle}:android/app/ContextImpl"
+        request("package-context", original)
+        context("getPackageName", text(config["package"]), handle=handle)
+        context("getApplicationInfo", f"object:{info_id}:{info}", info, handle)
+        context("getClassLoader", loader, "java/lang/ClassLoader", handle)
+        context("getApplicationContext", application, "android/content/Context", handle)
+        request("package-context", original)
+        request("context", application)
+        # Releasing the wire handle leaves the session's package Context intact.
+        queries.append((f"release\t{handle}", "ok"))
+        queries.append((f"instance-call\tandroid/content/Context\tgetPackageName\t()Ljava/lang/String;\t{handle}",
+                        "error\tjava.lang.IllegalArgumentException"))
+        fresh = format(int(handle, 16) + 1, "x")
+        request("package-context", f"object:{fresh}:android/app/ContextImpl")
+        context("getApplicationContext", application, "android/content/Context", fresh)
+
     data = thread + "$AppBindData"
     binding = f"{thread}\tmBoundApplication\tL{data};"
     if "--art-bind-only" in command:
@@ -614,7 +633,8 @@ def check_installed_art(command, expected_sdk, expected_heap_mib, expected_growt
         application_info("3")
         request(f"read-instance-field\t{data}\tprocessName\tLjava/lang/String;\t2", text(config["package"]))
         request(f"read-instance-field\t{data}\tinfo\tL{loaded};\t2", f"object:4:{loaded}")
-        loaded_package("1", "4", "3", f"object:5:{path_loader}")
+        loader = f"object:5:{path_loader}"
+        loaded_package("1", "4", "3", loader)
         queries.extend([
             (f"field\t{binding}", "missing"),
             (f"instance-field\t{thread}\tmBoundApplication\tLjava/lang/Object;", "missing"),
@@ -628,6 +648,7 @@ def check_installed_art(command, expected_sdk, expected_heap_mib, expected_growt
         request("context", "null")
         if expected_heap_mib is not None:
             request(f"call\t{probe}\tmaxHeapBytes\t()J", format(expected_heap_mib << 20, "x"))
+        package_context("6", "null", "3", loader)
         verify_art_replies(command, queries, expected_sdk, expected_heap_mib, expected_growth_mib)
         return
 
@@ -744,7 +765,7 @@ def check_installed_art(command, expected_sdk, expected_heap_mib, expected_growt
 
     # The package loader is e. Only loader discovery exports a child as f.
     start = 0x10 if discover else 0xf
-    thrown, params, member, thread_id, package_id, base = (format(start + offset, "x") for offset in range(6))
+    thrown, params, member, thread_id, package_id, base, package = (format(start + i, "x") for i in range(7))
     queries.append((f"call\t{record_hidden}\t8\tnull",
                     f"thrown\tobject:{thrown}:java/lang/IllegalArgumentException"))
     request(message + "\t" + thrown, text("unexpected label"))
@@ -768,6 +789,7 @@ def check_installed_art(command, expected_sdk, expected_heap_mib, expected_growt
     context("getApplicationInfo", "object:2:" + info, info, base)
     context("getClassLoader", loader, "java/lang/ClassLoader", base)
     queries.append((f"instance-field\t{binding}", "missing"))
+    package_context(package, app, "2", loader)
     verify_art_replies(command, queries, expected_sdk, expected_heap_mib, expected_growth_mib)
 
 

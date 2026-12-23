@@ -1643,6 +1643,7 @@ Result<void> JavaWorld::collectManaged(const RefTable &refs, std::vector<uint64_
 	for (const auto root : roots.value()) mark(root);
 	mark(managed_application_);
 	mark(managed_context_);
+	mark(managed_package_context_);
 	for (const auto &loader : loaders_) mark(loader.object);
 
 	auto fields = [&](const auto &values) {
@@ -1724,7 +1725,7 @@ Result<ManagedValue> JavaWorld::callbackException(uint64_t object) const
 		std::string(descriptorOfClass(record->class_object)) } } };
 }
 
-Result<void> JavaWorld::verifyContext(const ManagedObject &remote, uint64_t previous, std::string_view base)
+Result<uint64_t> JavaWorld::verifyContext(const ManagedObject &remote, uint64_t previous, std::string_view base)
 {
 	if (!remote.id || remote.array_length || remote.represented_loader ||
 		(previous && objectRecord(previous)->managed_id != remote.id))
@@ -1736,7 +1737,7 @@ Result<void> JavaWorld::verifyContext(const ManagedObject &remote, uint64_t prev
 	if (!type.value() || qualifier(type.value()) != remote.loader_id ||
 		!isAssignableFrom(findClass(base, 0), type.value()))
 		return managedError({ ErrorCode::EmulationFault, "ART context must derive from " + std::string(base) });
-	return {};
+	return type;
 }
 
 Result<ManagedObject> JavaWorld::contextLoader(const ManagedObject &context)
@@ -1748,6 +1749,41 @@ Result<ManagedObject> JavaWorld::contextLoader(const ManagedObject &context)
 	if (!loader || loader->represented_loader != kPrimaryLoader || loader->id == context.id)
 		return managedError({ ErrorCode::EmulationFault, "ART Context did not return the package loader" });
 	return *loader;
+}
+
+Result<uint64_t> JavaWorld::managedPackageContext()
+{
+	if (!managed_code_) return uint64_t{ 0 };
+	auto value = managed_code_->packageContext();
+	if (!value.ok())
+	{
+		// An older backend may lack this optional request. Do not stop a
+		// healthy session. Losing support for an existing root is a fault.
+		if (!managed_package_context_ && value.error().code == ErrorCode::Unsupported)
+			return value.error();
+		return managedError(value.error());
+	}
+	if (!managed_package_context_ && std::holds_alternative<std::monostate>(value.value()))
+		return uint64_t{ 0 };
+	const auto *context = std::get_if<ManagedObject>(&value.value());
+	if (!context) return managedError({ ErrorCode::EmulationFault, "invalid ART package Context response" });
+	auto type = verifyContext(*context, managed_package_context_, "android/content/Context");
+	if (!type.ok()) return type.error();
+	// The package can already be bound when getApplicationContext() is null.
+	// Validate the original Context directly without consulting the Application.
+	if (isAssignableFrom(findClass("android/app/Application", 0), type.value()))
+		return managedError({ ErrorCode::EmulationFault, "ART package Context cannot be an Application" });
+	if (managed_code_->runtimeLoadersEnabled())
+	{
+		auto loader = contextLoader(*context);
+		if (!loader.ok()) return loader.error();
+		auto imported = importObject(loader.value(), false);
+		if (!imported.ok()) return imported.error();
+	}
+	auto imported = importObject(*context, false);
+	if (!imported.ok()) return imported.error();
+	managed_package_context_ = imported.value();
+	return managed_package_context_;
 }
 
 Result<uint64_t> JavaWorld::managedApplicationContext()

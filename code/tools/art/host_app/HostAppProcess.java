@@ -312,7 +312,7 @@ public final class HostAppProcess {
                         || threadClass.getMethod("currentApplication").invoke(null) != null) {
                     throw new IllegalStateException("Unexpected process state before Application creation");
                 }
-                return new ArtWorker.Session(context.getClassLoader(), null, null, false, bindingFields);
+                return new ArtWorker.Session(context.getClassLoader(), null, null, false, context, bindingFields);
             }
 
             StrictMode.ThreadPolicy saved = StrictMode.allowThreadDiskWrites();
