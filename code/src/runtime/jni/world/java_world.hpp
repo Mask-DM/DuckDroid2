@@ -213,10 +213,15 @@ class JavaWorld
 	// class to be declared. A malformed descriptor or an unknown element class
 	// is NotFound.
 	Result<uint64_t> findArrayClass(std::string_view descriptor);
-	// A missing object component is reported as a view into descriptor.
-	// Bad descriptors and backend failures leave the view empty.
+	// A missing element and a failed hierarchy lookup can both report
+	// NotFound. Only a missing element names a class for a Java exception.
+	struct ArrayLookup
+	{
+		std::string_view missing_component; // Borrows the descriptor.
+		bool resolution_failed = false;
+	};
 	Result<uint64_t> findArrayClass(std::string_view descriptor, uint64_t loader,
-		std::string_view *missing_component = nullptr);
+		ArrayLookup *lookup = nullptr);
 	Result<uint64_t> classLookupException(std::string_view missing, uint32_t tid);
 	// Returns the method id, or 0. Searches the class and its superclasses.
 	[[nodiscard]] uint64_t findMethod(uint64_t class_object,

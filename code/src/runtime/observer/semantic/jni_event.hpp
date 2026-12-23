@@ -16,6 +16,7 @@ enum class JniEventKind : uint8_t
 	MissingField,
 	UnsupportedFunction,
 	RegistrationFailed,
+	ClassResolutionFailed,
 };
 
 constexpr std::string_view jniEventKindName(JniEventKind kind) noexcept
@@ -32,6 +33,8 @@ constexpr std::string_view jniEventKindName(JniEventKind kind) noexcept
 		return "unsupported-function";
 	case JniEventKind::RegistrationFailed:
 		return "registration-failed";
+	case JniEventKind::ClassResolutionFailed:
+		return "class-resolution-failed";
 	}
 	return "?";
 }

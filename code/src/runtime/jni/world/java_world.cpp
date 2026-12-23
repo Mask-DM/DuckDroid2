@@ -893,9 +893,9 @@ Result<uint64_t> JavaWorld::findArrayClass(std::string_view descriptor)
 }
 
 Result<uint64_t> JavaWorld::findArrayClass(std::string_view descriptor, uint64_t loader,
-	std::string_view *missing_component)
+	ArrayLookup *lookup)
 {
-	if (missing_component) *missing_component = {};
+	if (lookup) *lookup = {};
 	if (!knownLoader(loader)) return Error{ ErrorCode::InvalidArgument, "unknown class loader" };
 	if (descriptor.size() < 2 || descriptor.front() != '[')
 	{
@@ -933,11 +933,15 @@ Result<uint64_t> JavaWorld::findArrayClass(std::string_view descriptor, uint64_t
 			element_class.find('\0') != std::string_view::npos)
 			return Error{ ErrorCode::NotFound, "invalid array element name" };
 		auto resolved = resolveClass(element_class, loader);
-		if (!resolved.ok()) return resolved.error();
+		if (!resolved.ok())
+		{
+			if (lookup) lookup->resolution_failed = true;
+			return resolved.error();
+		}
 		component = resolved.value();
 		if (component == 0)
 		{
-			if (missing_component) *missing_component = element_class;
+			if (lookup) lookup->missing_component = element_class;
 			return Error{ ErrorCode::NotFound,
 				"array element class is not declared: " + std::string(element_class) };
 		}

@@ -111,7 +111,7 @@ build/duckemu_worker --init-so --strict-jni --app "$PACKAGE" \
 
 挂接和完整 Application 入口均由应用自行加载库。省略 `library` 时仍执行安装校验，准备响应中的 `installation.target` 为 `null`。两个入口都支持用 `dd_application_context` 查询身份、权限或 Provider。
 
-直接打开文件或使用 [APK 条目选择工具](code/tools/mcp/README.md) 进行静态查询。需要安装上下文时，用 `apk_install.py` 将原包准备到新的本地目录，得到 `install.json` 及挂载文件。该操作不安装到手机。
+直接打开文件或使用 [APK 条目选择工具](code/tools/mcp/README.md) 进行静态查询。需要安装上下文时，用 `apk_install.py` 将原包准备到新的本地目录，得到 `install.json` 及挂载文件。该操作不安装到手机。用户 0 的独立安装使用客体应用 UID 10000。使用 `--installed-art` 时，缺少 `uid` 的独立安装记录会被拒绝。请用下方命令在新目录生成记录，并配套更新 Worker 和 `duck-host.jar`。
 
 ```sh
 python3 -B code/tools/mcp/apk_install.py --apk "$APK" --output "$INSTALL_DIR" --aapt "$AAPT"

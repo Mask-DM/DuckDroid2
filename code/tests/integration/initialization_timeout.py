@@ -1254,6 +1254,9 @@ def check_art_inputs(server):
                 data_dir=f"/data/user/0/{package}", device_protected_data_dir=f"/data/user_de/0/{package}",
                 native_library_dir=f"/data/app/{package}/lib/arm64", filesystem_roots=[empty],
                 filesystem_write_root=str(state), library_search_paths=[])
+            install.write_text(json.dumps(record))
+            failure("--apk-install", "invalid_record")
+            record["uid"] = 10000
             for uid in (None, True, 9999, 20000, "10000", 10000.0, (1 << 32) + 10000):
                 install.write_text(json.dumps(dict(record, uid=uid)))
                 failure("--apk-install", "invalid_record")

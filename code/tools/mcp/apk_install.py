@@ -244,6 +244,9 @@ def install_apk(apk, output, aapt, user=0, *, target=None, digest=None, scratch=
             if file_digest(base_target) != digest:
                 raise ValueError("APK changed during installation")
             config["uid"] = application_uid(output)
+        elif user == 0:
+            # A standalone installation owns a separate, single-package world.
+            config["uid"] = APPLICATION_UIDS.start
         ce = PurePosixPath(config["data_dir"].lstrip("/"))
         de = PurePosixPath(config["device_protected_data_dir"].lstrip("/"))
         state_root = staged / "state"

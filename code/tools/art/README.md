@@ -850,7 +850,17 @@ ArtWorker.java.
 ## Run an installed APK's Application on the host
 
 Use `duckemu_worker --installed-art BOOTCLASSPATH_FILE --apk-install INSTALL_JSON`
-to run an Application inside Android 15 ARM64 ART. The entry point registers the
+to run an Application inside Android 15 ARM64 ART. The install record must
+specify user 0 and an integer `uid` in 10000..19999, including for deferred
+startup. Regenerate standalone records missing this field in a fresh
+directory with `apk_install.py`. Rebuild the helper JAR with the worker.
+
+Before binding the package, the launcher registers the application thread
+Binder with RuntimeInit and publishes ActivityThread's own main Handler.
+The synchronous worker does not run a continuous main Looper. Posting a
+notification does not establish delivery of its callback.
+
+The entry point registers the
 real framework JNI methods, parses the staged APK and its signing certificates,
 and creates `ActivityThread`, `LoadedApk`, `Instrumentation` and
 `ContextImpl`. The APK's own `Application.attachBaseContext` runs through
@@ -1115,7 +1125,7 @@ in both tests to check the initial limit. This adds one reply from
 the flag, the order of the startup messages and the limit before Application
 creation. These expected values only control assertions.
 
-With `--art-bind-only` the test checks 49 replies, including stable
+With `--art-bind-only` the test checks 56 replies, including stable
 ActivityThread and AppBindData identities, the installed data directory, invalid
 receivers and unavailable fields. It checks the package Context while
 `context` and `getApplicationContext()` remain null. The C++ bind-only check
@@ -1125,19 +1135,21 @@ an SO. The same
 the fixture explicitly requires a non-null Application.
 
 The default protocol test checks the runtime target before Context creation and
-146 replies including the Context's target SDK, object identity, package and
+153 replies including the Context's target SDK, object identity, package and
 storage paths, asset bytes, EOF, DEX calls, call kinds, errors, declaration
 lookups for fields, constructors, non-public methods and array signatures,
 and repeated lookups across more than 16 methods. It verifies that a fresh
 reflected Method for a private target retains its Java access checks.
 Both lifecycle tests compare the thread's Application to the Context handle.
-All three modes check package cache hits and misses, the paths and
+All three modes compare the install UID to both ApplicationInfo and
+Process.myUid(), verify the Binder identity and check that ActivityThread's
+Handler uses the main Looper. They check package cache hits and misses, the paths and
 ApplicationInfo on LoadedApk, and the loader of the Probe class. They also
 query the original package Context twice, release its handle, reject the
 stale handle and obtain a fresh handle for the same session.
 After Application creation, the base ContextImpl must refer back to the
 same Application, ApplicationInfo and class loader.
-With `--runtime-loaders` the test checks 156 replies. It also checks signer counts
+With `--runtime-loaders` the test checks 163 replies. It also checks signer counts
 and completion of `Application.onCreate`. The strict run expects
 `jni_on_load=0x00010006 jni_diagnostics=0 jni_registered=1`. The installed C++ probe
 uses a 240-second initialization budget. It checks immediate startup and
@@ -1215,6 +1227,10 @@ still has `passed=false`.
 The optional `initialization.jni_requests` record contains `total`, `omitted`
 and up to four failure `entries`. Each entry identifies the JNI operation,
 slot, thread, class, member, signature, reason and `loader_id` when known.
+If FindClass cannot finish resolution, for example when the ART handshake
+fails, the event kind is `class-resolution-failed` with reason `resolution-error`.
+A `missing-class` event with reason `managed-miss` or `dex-miss` records a
+completed lookup with no matching class. Consult the failure phase for the cause.
 A lookup uses the requesting loader. An invalid class handle has no known
 loader. The `truncated` flag covers clipping and UTF-8 replacement. The
 reader omits incomplete or inconsistent summaries. Check `jni_diagnostics`
@@ -1964,7 +1980,7 @@ guest execution. Preparing the instance does not open the files.
 
 | `option` | `reason` | Check |
 |---|---|---|
-| `--apk-install` | `open_failed`, `read_failed`, `invalid_record` | File accessibility, JSON, Android user, ABI and installed paths |
+| `--apk-install` | `open_failed`, `read_failed`, `invalid_record` | File accessibility, JSON, user 0, application UID, ABI and installed paths |
 | `--installed-art` | `open_failed`, `read_failed`, `invalid_boot_class_path` | A single line of absolute guest paths, without the helper JAR |
 | `--property-file` | `read_failed`, `invalid_properties` | Readable `name=value` file. If provided, `ro.build.version.sdk` must equal `35` |
 | `--linker-config` | `read_failed`, `no_matching_directory`, `invalid_configuration`, `unsupported_variable` | Readability and directory selection for the executable, section and namespace definitions, path variables |
@@ -2707,7 +2723,8 @@ The reverse query accepts a single integer through the ROM's Binder proxy.
 It returns the one visible package for the installed process UID and null
 for an unknown UID. Only the current installation participates. In a deployed
 environment each installation receives a persistent user 0 UID from 10000 to
-19999. A standalone record without `uid` retains the default process identity.
+19999. Each standalone user 0 installation has its own single-package
+address space and receives UID 10000.
 The service has no shared-UID membership list, SDK sandbox mapping or cross-user
 permission service.
 
@@ -2755,6 +2772,10 @@ To test the client inside a signed APK, compile
 declare a factory. In the APK manifest, set
 `android:name="org.duckdroid.art.PackageIdentityApplication"` on the
 `application` element. Keep the test Application out of the boot JAR.
+During attach this fixture registers a SharedPreferences listener and
+commits an incremented value from a background thread. Expect
+`DUCK_ART_USER_PREFERENCES_OK` before `DUCK_ART_APPLICATION_ONCREATE_OK`.
+The test waits only for the commit.
 
 For a separate Activity lookup check, package the same compiled classes
 using this API 35 manifest variant in `org.duckdroid.art`.

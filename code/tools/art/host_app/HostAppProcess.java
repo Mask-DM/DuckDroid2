@@ -37,6 +37,7 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 import org.xmlpull.v1.XmlPullParser;
+import android.os.Handler;
 import android.os.IBinder;
 import android.os.IInterface;
 import android.os.Looper;
@@ -231,7 +232,6 @@ public final class HostAppProcess {
         final String declaredFactory = info.appComponentFactory;
         bindRuntime(info);
         Object thread = newActivityThread(threadClass);
-        setField(threadClass, null, "sCurrentActivityThread", thread);
         Class<?> compatClass = Class.forName("android.content.res.CompatibilityInfo");
         Object compat = compatClass.getField("DEFAULT_COMPATIBILITY_INFO").get(null);
         start.bindNs = SystemClock.elapsedRealtimeNanos();
@@ -1066,7 +1066,20 @@ public final class HostAppProcess {
     private static Object newActivityThread(Class<?> threadClass) throws Exception {
         Constructor<?> constructor = threadClass.getDeclaredConstructor();
         constructor.setAccessible(true);
-        return constructor.newInstance();
+        Object thread = constructor.newInstance();
+        setField(threadClass, null, "sCurrentActivityThread", thread);
+
+        // ActivityThread.attach and main publish these before handleBindApplication.
+        // RuntimeInit holds the application thread Binder, not the Application.
+        IInterface applicationThread = (IInterface) threadClass.getMethod("getApplicationThread").invoke(thread);
+        Class.forName("com.android.internal.os.RuntimeInit").getMethod("setApplicationObject", IBinder.class)
+                .invoke(null, applicationThread.asBinder());
+        Handler handler = (Handler) threadClass.getMethod("getHandler").invoke(thread);
+        if (handler.getLooper() != Looper.getMainLooper()) {
+            throw new IllegalStateException("ActivityThread is not bound to the main looper");
+        }
+        setField(threadClass, null, "sMainThreadHandler", handler);
+        return thread;
     }
 
     private static Object newLoadedApk(Class<?> threadClass, Class<?> loadedApkClass, Object thread,

@@ -1074,7 +1074,7 @@ bool ApplyApkInstall(Arguments &arguments)
 			return InputFailure(arguments, ArtInputIssue::InstallInvalid);
 		}
 
-		if (install.contains("uid"))
+		if (!arguments.installed_art.empty() || install.contains("uid"))
 		{
 			if (!duckemu::validApplicationUid(install))
 			{
@@ -1121,11 +1121,6 @@ bool ApplyApkInstall(Arguments &arguments)
 		const bool embedded = arguments.init_so_mode && !install.value("extract_native_libs", true);
 		if (!arguments.installed_art.empty() || embedded)
 		{
-			if (!arguments.installed_art.empty() && install.at("user") != 0)
-			{
-				std::fprintf(stderr, "worker: --installed-art supports Android user 0 only\n");
-				return InputFailure(arguments, ArtInputIssue::InstallInvalid);
-			}
 			const auto staged = std::filesystem::path(roots.front()) /
 				std::filesystem::path(context.source_dir).relative_path();
 			if (install.at("host_apk") != staged.string())

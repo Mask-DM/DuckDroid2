@@ -12,6 +12,9 @@
 #include <vector>
 
 #include "runtime/clock/runtime_clock.hpp"
+#include "runtime/jni/env/jni_state.hpp"
+#include "runtime/jni/jni_layout.hpp"
+#include "runtime/observer/event_bus.hpp"
 #include "runtime/jni/envs/apk_context.hpp"
 #include "runtime/jni/envs/envs.hpp"
 #include "runtime/jni/jni_types.hpp"
@@ -65,6 +68,56 @@ struct CollectionBackend : ManagedCodeBackend
 	Result<ManagedValue> applicationContext() override { return ManagedValue{}; }
 	Result<ManagedValue> packageContext() override { return ManagedValue{}; }
 };
+
+void checkFindClassFailures()
+{
+	struct Backend final : CollectionBackend
+	{
+		Result<std::optional<std::string>> lookupClass(std::string_view type) override
+		{
+			if (type == "fixture/Child") return std::optional<std::string>{ "fixture/AbsentBase" };
+			return std::optional<std::string>{};
+		}
+	};
+
+	RuntimeMemory memory;
+	RuntimeClock clock;
+	auto thunks = ThunkTable::create(memory);
+	CHECK_RESULT(thunks);
+	if (!thunks.ok()) return;
+	auto world = std::make_unique<JavaWorld>(memory, clock);
+	CHECK_RESULT(world->initialize());
+	CHECK_RESULT(world->installManagedCode(std::make_shared<Backend>(), {}));
+	auto scratch = world->arena().allocate(64);
+	CHECK_RESULT(scratch);
+	if (!scratch.ok()) return;
+	observer::EventBus events;
+	std::vector<observer::JniEvent> failures;
+	events.addJniListener([&](const auto &event) { failures.push_back(event); });
+	auto state = JniState::create(memory, *thunks.value(), &events, std::move(world));
+	CHECK_RESULT(state);
+	if (!state.ok()) return;
+	auto &jni = *state.value();
+	HostCallArgs args;
+	args.thread_pointer = 0x1000;
+	args.x = { jni.javaVm(), scratch.value() };
+	CHECK_EQ(jni.invokeVm(JvmSlotAttachCurrentThread, args), kJniOk);
+	uint64_t env = 0;
+	CHECK_RESULT(memory.read(GuestVA{ scratch.value() }, &env, sizeof(env)));
+	for (const std::string name : { "fixture/Child", "[[Lfixture/Child;" })
+	{
+		CHECK_RESULT(memory.write(GuestVA{ scratch.value() }, name.c_str(), name.size() + 1));
+		args.x = { env, scratch.value() };
+		CHECK_EQ(jni.invokeEnv(JniSlotFindClass, args), 0);
+		auto error = jni.world().takeManagedCodeError();
+		CHECK(error && error->code == ErrorCode::NotFound);
+		CHECK_EQ(failures.size(), 1);
+		if (failures.size() != 1) return;
+		CHECK(failures[0].kind == observer::JniEventKind::ClassResolutionFailed);
+		CHECK(failures[0].reason == "resolution-error" && failures[0].class_descriptor == name);
+		failures.clear();
+	}
+}
 
 void checkCollectionReferences()
 {
@@ -268,18 +321,18 @@ void checkDexDeclarations()
 	if (!child || !base) return;
 	auto missing = world.resolveClass("org/duckdroid/fixture/Missing");
 	CHECK(missing.ok() && !missing.value());
-	std::string_view missing_component;
-	CHECK(!world.findArrayClass("[Lorg/duckdroid/fixture/Missing;", 0, &missing_component).ok());
-	CHECK(missing_component == "org/duckdroid/fixture/Missing");
+	JavaWorld::ArrayLookup lookup;
+	CHECK(!world.findArrayClass("[Lorg/duckdroid/fixture/Missing;", 0, &lookup).ok());
+	CHECK(!lookup.resolution_failed && lookup.missing_component == "org/duckdroid/fixture/Missing");
 	for (const char *descriptor : { "[L[B;", "[Lbad;tail;", "[L/foo;", "[Lfoo/;", "[Lfoo//Bar;", "[La.b;" })
 	{
-		missing_component = "previous";
-		CHECK(!world.findArrayClass(descriptor, 0, &missing_component).ok());
-		CHECK(missing_component.empty());
+		lookup = { "previous", true };
+		CHECK(!world.findArrayClass(descriptor, 0, &lookup).ok());
+		CHECK(!lookup.resolution_failed && lookup.missing_component.empty());
 	}
 	CHECK_RESULT(world.findArrayClass("[B"));
-	CHECK(!world.findArrayClass("[L[B;", 0, &missing_component).ok());
-	CHECK(missing_component.empty());
+	CHECK(!world.findArrayClass("[L[B;", 0, &lookup).ok());
+	CHECK(!lookup.resolution_failed && lookup.missing_component.empty());
 	CHECK(!world.findArrayClass(std::string(256, '[') + "I").ok());
 
 	const auto hash = world.findMethod(child, "hash", "([BI)J", true);
@@ -1892,6 +1945,7 @@ int main()
 	checkApkContext(world);
 	checkDexDeclarations();
 	checkDexLoaders();
+	checkFindClassFailures();
 	checkInterruptedImport();
 
 	return test::finish("jni_world_test");

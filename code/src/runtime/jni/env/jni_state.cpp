@@ -614,12 +614,13 @@ int64_t JniState::dispatchEnv(uint32_t slot, HostCallArgs &args)
 		// Resolve the component before selecting an array. An ancestor may
 		// already have a same-named array with a different component class.
 		const bool array = name.value().starts_with('[');
-		std::string_view missing;
-		auto resolved = array ? world_->findArrayClass(name.value(), loader, &missing) :
+		JavaWorld::ArrayLookup lookup;
+		auto resolved = array ? world_->findArrayClass(name.value(), loader, &lookup) :
 			world_->resolveClass(name.value(), loader);
-		if (!resolved.ok() && (!array || resolved.error().code != ErrorCode::NotFound))
+		if (!resolved.ok() && (!array || lookup.resolution_failed || resolved.error().code != ErrorCode::NotFound))
 		{
-			publishMissing(observer::JniEventKind::MissingClass, name.value(), {}, {}, slot, tid,
+			// A resolver failure (including a lost ART session) is not a negative lookup.
+			publishMissing(observer::JniEventKind::ClassResolutionFailed, name.value(), {}, {}, slot, tid,
 				"resolution-error", origin);
 			return 0;
 		}
@@ -633,7 +634,7 @@ int64_t JniState::dispatchEnv(uint32_t slot, HostCallArgs &args)
 				reason = name.value().empty() ? "invalid-name" : "unresolved-array";
 			}
 			publishMissing(observer::JniEventKind::MissingClass, name.value(), {}, {}, slot, tid, reason, origin);
-			if (!array) missing = name.value();
+			const std::string_view missing = array ? lookup.missing_component : std::string_view(name.value());
 			if (world_->hasManagedCode() && !missing.empty() && !env_slots_.at(thread_key).pending_exception)
 			{
 				auto exception = world_->classLookupException(missing, tid);

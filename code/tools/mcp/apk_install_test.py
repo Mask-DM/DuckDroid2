@@ -16,7 +16,7 @@ import warnings
 import zipfile
 from pathlib import Path
 
-from apk_install import (LIST_PAGE_SIZE, check_target, install_apk, list_installations, package_cache_inputs,
+from apk_install import (APPLICATION_UIDS, LIST_PAGE_SIZE, check_target, install_apk, list_installations, package_cache_inputs,
                          package_cache_key, stage_target)
 
 
@@ -364,7 +364,7 @@ def jni_requests(lines, report):
         if not isinstance(event, dict) or event.keys() != fields:
             return None
         if event["kind"] not in ("missing-class", "missing-method", "missing-field",
-                                 "unsupported-function", "registration-failed"):
+                                 "unsupported-function", "registration-failed", "class-resolution-failed"):
             return None
         if not unsigned(event["slot"], 32) or not unsigned(event["tid"], 32):
             return None
@@ -557,6 +557,8 @@ def check_installed_art(command, expected_sdk, expected_heap_mib, expected_growt
     """Optional Android 15 protocol check with the signed Probe APK and full ART roots."""
     record = Path(command[command.index("--apk-install") + 1])
     config = json.loads(record.read_text())
+    if type(config.get("uid")) is not int or config["uid"] not in APPLICATION_UIDS:
+        sys.exit(f"{record}: expected an application UID, regenerate the install record with apk_install.py")
     queries = []
 
     def text(value):
@@ -575,6 +577,9 @@ def check_installed_art(command, expected_sdk, expected_heap_mib, expected_growt
     path_loader = "dalvik/system/PathClassLoader"
 
     def application_info(handle):
+        uid = format(config["uid"], "x")
+        request(f"read-instance-field\t{info}\tuid\tI\t{handle}", uid)
+        request("call\tandroid/os/Process\tmyUid\t()I", uid)
         request(f"read-instance-field\t{info}\ttargetSdkVersion\tI\t{handle}", format(expected_sdk, "x"))
         for field, key in (("packageName", "package"), ("sourceDir", "source_dir"),
                            ("publicSourceDir", "public_source_dir"), ("dataDir", "data_dir"),
@@ -600,6 +605,18 @@ def check_installed_art(command, expected_sdk, expected_heap_mib, expected_growt
         request(f"instance-call\t{thread}\tgetApplication\t()Landroid/app/Application;\t{handle}", application)
         request(f"call\t{thread}\tcurrentApplication\t()Landroid/app/Application;", application)
         request(f"call\t{thread}\tcurrentPackageName\t()Ljava/lang/String;", text(config["package"]))
+
+    def process_bindings(thread_id, first):
+        binder, handler, looper = (format(first + i, "x") for i in range(3))
+        app_thread = thread + "$ApplicationThread"
+        endpoint = f"object:{binder}:{app_thread}"
+        request(f"instance-call\t{thread}\tgetApplicationThread\t()L{app_thread};\t{thread_id}", endpoint)
+        request("call\tcom/android/internal/os/RuntimeInit\tgetApplicationObject\t()Landroid/os/IBinder;", endpoint)
+        request(f"instance-call\t{thread}\tgetHandler\t()Landroid/os/Handler;\t{thread_id}",
+                f"object:{handler}:{thread}$H")
+        main = f"object:{looper}:android/os/Looper"
+        request(f"instance-call\tandroid/os/Handler\tgetLooper\t()Landroid/os/Looper;\t{handler}", main)
+        request("call\tandroid/os/Looper\tgetMainLooper\t()Landroid/os/Looper;", main)
 
     def package_context(handle, application, info_id, loader):
         # The original package ContextImpl predates the Application's base Context.
@@ -649,6 +666,7 @@ def check_installed_art(command, expected_sdk, expected_heap_mib, expected_growt
         if expected_heap_mib is not None:
             request(f"call\t{probe}\tmaxHeapBytes\t()J", format(expected_heap_mib << 20, "x"))
         package_context("6", "null", "3", loader)
+        process_bindings("1", 8)
         verify_art_replies(command, queries, expected_sdk, expected_heap_mib, expected_growth_mib)
         return
 
@@ -790,6 +808,7 @@ def check_installed_art(command, expected_sdk, expected_heap_mib, expected_growt
     context("getClassLoader", loader, "java/lang/ClassLoader", base)
     queries.append((f"instance-field\t{binding}", "missing"))
     package_context(package, app, "2", loader)
+    process_bindings(thread_id, int(package, 16) + 2)
     verify_art_replies(command, queries, expected_sdk, expected_heap_mib, expected_growth_mib)
 
 
@@ -885,6 +904,13 @@ def expect_art_options(command, output):
     invalid = output / "inconsistent.json"
     rejected = args.copy()
     rejected[rejected.index("--apk-install") + 1] = str(invalid)
+    invalid.write_text(json.dumps({k: v for k, v in config.items() if k != "uid"}))
+    check = subprocess.run([sys.executable, "-B", __file__, "--check-art", *rejected],
+                           capture_output=True, text=True, timeout=10)
+    assert check.returncode == 1 and "application UID" in check.stderr and "Traceback" not in check.stderr, check
+    for extra in ([], dex, bind):
+        result = subprocess.run(rejected + extra, capture_output=True, text=True, timeout=10)
+        assert result.returncode == 1 and "application UID" in result.stderr and not result.stdout, result
     for changes, cause in (({"user": 1}, "Android user 0"), ({"host_apk": "other"}, "host_apk"),
                            ({"files_dir": "/other"}, "inconsistent"),
                            ({"native_libraries": [dict(config["native_libraries"][0], guest_path="/other")]},
@@ -1118,6 +1144,7 @@ def expect_worker_install(worker, libc, output, optional_class):
     result = subprocess.run(optional + unavailable + lazy, capture_output=True, text=True)
     assert result.returncode == 1 and "ART worker start" in result.stderr, result
     assert "initialized" not in result.stdout and "managed-miss" not in result.stderr, result
+    start_failed = result
 
     def metadata_run(scenario, extra=(), command=optional):
         flags = ["--art-worker-arg", "--runtime-loaders"] if scenario in LOADER_CASES else []
@@ -1156,6 +1183,13 @@ def expect_worker_install(worker, libc, output, optional_class):
     assert report["error"] == "ART worker reported a parent for java/lang/Object", rejected
     assert report["art_caller"] == "target.JNI_OnLoad", rejected
     assert "managed-miss" not in rejected.stderr, rejected
+    for failed in (start_failed, rejected):
+        # The peer failed before it could answer whether this class exists.
+        failure = initialization_report(failed.stderr.encode())
+        lookup = failure["jni_requests"]["entries"][0]
+        assert (lookup["kind"], lookup["operation"], lookup["class"], lookup["reason"]) == (
+            "class-resolution-failed", "FindClass", "org/duckdroid/OptionalFeature", "resolution-error"), failure
+        assert "missing-class class=org/duckdroid/OptionalFeature" not in failed.stderr, failed
     for scenario in ("wrong-kind", "no-declaration"):
         result = metadata_run(scenario)
         assert result.returncode == 1 and "missing-method" in result.stderr, result
@@ -1950,6 +1984,7 @@ def main(probe, elf, worker=None, libc=None, optional_class=None):
         config = json.loads(subprocess.check_output(args, text=True))
         assert config == json.loads((output / "install.json").read_text())
         assert config["package"] == PACKAGE and config["extract_native_libs"]
+        assert config["uid"] == 10000
         expect_storage(output, config, 0)
         assert (output / "state" / "data" / "data" / PACKAGE / "files").is_dir()
         assert Path(config["host_apk"]).read_bytes() == apk.read_bytes()
@@ -1990,6 +2025,7 @@ def main(probe, elf, worker=None, libc=None, optional_class=None):
             (work / "pair" / "install.json").write_text(json.dumps(pair))
             result = subprocess.run(command, capture_output=True, text=True, timeout=10)
             assert result.returncode == 1 and "cannot find libb.so" in result.stderr, result
+        assert "uid" not in embedded
         expect_storage(work / "embedded", embedded, 10)
         assert not (work / "embedded" / "state" / "data" / "data").exists()
 
@@ -2002,7 +2038,7 @@ def main(probe, elf, worker=None, libc=None, optional_class=None):
 
         make_apk(apk, None, b"true")
         managed = install_apk(apk, work / "managed-only", str(sdk))
-        assert not managed["native_libraries"]
+        assert managed["uid"] == 10000 and not managed["native_libraries"]
         expect_storage(work / "managed-only", managed, 0)
         assert not (work / "managed-only" / "code" / managed["native_library_dir"].lstrip("/")).exists()
 

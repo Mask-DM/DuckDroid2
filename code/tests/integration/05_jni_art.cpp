@@ -13,6 +13,7 @@
 #include <string_view>
 #include <vector>
 
+#include "common/application_uid.hpp"
 #include "runtime/instance/runtime_instance.hpp"
 #include "runtime/jni/jni_types.hpp"
 #include "runtime/jni/world/art_process.hpp"
@@ -81,7 +82,7 @@ Result<void> checkInstalledContext(jni::ManagedCodeBackend &worker, std::string_
 	const auto *value = std::get_if<uint64_t>(&uid.value());
 	const auto *actual_uid = std::get_if<uint64_t>(&process_uid.value());
 	const auto *path = std::get_if<std::u16string>(&source.value());
-	if (value == nullptr || actual_uid == nullptr || *value == 0 || *value != *actual_uid ||
+	if (value == nullptr || actual_uid == nullptr || !isApplicationUid(*value) || *value != *actual_uid ||
 	    path == nullptr || !path->starts_with(u"/") || !path->ends_with(u".apk"))
 	{
 		return Error{ ErrorCode::InvalidArgument, "installed UID or APK path does not match the target process" };

@@ -97,7 +97,7 @@
 
 [环境部署与实例操作](../code/tools/mcp/README.md)将只读系统树、框架辅助模块和每份 APK 的可写数据分开。按照 AOSP `PackageManagerServiceUtils.getNextCodePath` 的目录规则生成两段独立的 16 字节 URL 安全 Base64 随机值。`arm64-v8a` 是 APK 中的 ABI 目录，`arm64` 是 `PackageAbiHelperImpl` 按指令集选择的解包目录。宿主按 APK 内容摘要选择安装记录，客体使用安装路径。保留 `/data/user/0` 指向 `/data/data` 的别名方向，宿主使用相对链接 `../data`。文件读写共用同一目录，链接文本及挂载元数据未复现完整设备。
 
-部署模式按安装 ID 保存用户 0 的客体 UID。范围取自 Android 15 `frameworks/base/core/java/android/os/Process.java` 中的 `FIRST_APPLICATION_UID` 和 `LAST_APPLICATION_UID`。分配策略属于本框架，同包名的不同内容可分别安装。`dd_case_prepare` 将安装响应中的 UID 交给运行实例，Worker 从安装记录读取同一值。`--installed-art --init-so` 将已校验的 UID 传给延迟启动的 ART 子进程。独立 `--apk-install` 读取无 UID 的记录时沿用进程默认配置，不参与部署目录的分配。
+部署模式按安装 ID 保存用户 0 的客体 UID。范围取自 Android 15 `frameworks/base/core/java/android/os/Process.java` 中的 `FIRST_APPLICATION_UID` 和 `LAST_APPLICATION_UID`。分配策略属于本框架，同包名的不同内容可分别安装。`dd_case_prepare` 将安装响应中的 UID 交给运行实例，Worker 从安装记录读取同一值。`--installed-art --init-so` 将已校验的 UID 传给延迟启动的 ART 子进程。独立安装的用户 0 在单应用地址空间中使用 UID 10000。所有 `--installed-art` 入口在启动前核对安装记录的用户和 UID，缺失、类型错误或越界都会返回 `--apk-install` 的 `invalid_record`。纯原生入口仍可读取无 UID 的安装记录。
 
 客体 UID 和主 GID 进入 `DeviceProfile`，供系统调用、辅助向量、`/proc/self/status`、文件属主及 Binder 使用。仅核对应用自己的文件属主。只读系统文件的属主、补充组和跨进程权限边界没有完整实现。应用身份不改变宿主用户。
 
@@ -341,6 +341,8 @@ JNI 方法 ID 可以由本地对象和同类的 ART 对象共用。JavaWorld 根
 
 Worker 在运行实例销毁后、结束状态前向标准错误写入一条 `init-so: jni_requests=` JSON。`total` 为失败事件数，`entries` 最多保留前 4 条，长度预算为 3,800 字节，`omitted` 表示省略数量。`class`、`name`、`signature`、`reason` 的原始上限分别是 128、96、160、48 字节。发生截断或无效编码替换时 `truncated` 为真。`loader_id` 在类查找失败时标识发起查找的加载器，在已知目标类的成员查找失败时标识目标类的定义加载器。未知值为 `null`。空类导致的注册失败没有可核实的定义加载器。
 
+`FindClass` 因解析器错误或 ART 会话中断未能完成查询时，事件类型为 `class-resolution-failed`，原因为 `resolution-error`。此时不能断言类不存在。`missing-class` 配合 `managed-miss` 或 `dex-miss` 表示查找完成且未命中。两类事件均计入严格 JNI 诊断。
+
 单库命令可加 [`--init-monitor DIR`](../code/tools/art/README.md#initialization-events)，默认关闭。宿主目录须已存在、可写且在全部客体文件根目录之外。每次新建权限为 0600 的 `art-XXXXXX.tsv`，标准错误输出文件名。单库主进程的 `source` 为 `init`，`--installed-art` 启动的内部 ART 子进程为 `worker`，分别从 1 编号。外部 `--art-worker` 仅记录主进程可见的事件。阶段返回后允许再次出现，销毁完成后的 `init/finish` 记录初始化结束状态。没有结束行时无法判定结果。检测到日志写入失败时命令返回 1。日志写入会占用时间和磁盘空间。
 
 批量入口 `apk_install_test.py --check-libraries` 校验摘要后写入 `initialization.jni_requests`。未创建运行实例或没有完整记录时可缺少该字段。仅凭字段缺失无法断定诊断为零。严格模式仍依据完整诊断数判定。
@@ -354,6 +356,8 @@ Worker 在运行实例销毁后、结束状态前向标准错误写入一条 `in
 命令行的 [`--installed-art --art-bind-only`](../code/tools/art/README.md#bind-an-installed-package-before-creating-its-application) 在创建包 Context 和初始化 Instrumentation 后提供 Java 会话。它核对当前 ActivityThread、包名和空 Application，使用包加载器解析类。`context` 返回空引用。该入口不调用 `makeApplicationInner`、`attachBaseContext` 和 `onCreate`。创建包加载器仍可能执行清单指定的 AppComponentFactory。与 `--init-so --art-on-demand` 合用时，首次远程请求才触发绑定。没有远程请求时，参数日志只能证明选择了模式，实际完成标志为 `DUCK_ART_BIND_ONLY_OK`。MCP 的 `entry=library` 仍独立加载 DEX。
 
 安装态 ART 的 `package-context` 请求返回绑定时创建的原始 `ContextImpl`。C++ 的 `RuntimeInstance::resolvePackageContext()` 可触发延迟启动，成功时返回当前 JavaWorld 的对象地址。运行实例在回收时保留这个对象，重复查询校验对象身份。启用运行时加载器后还会核对包加载器。所有托管后端都必须实现 `packageContext()`。没有绑定包的会话和仅有安装元数据的实例查询时返回 `NotFound`。后端查询失败时，运行实例返回原始错误并进入故障状态，后续调用返回 `InvalidArgument`。
+
+安装态启动器在绑定包前将 `ActivityThread.getApplicationThread().asBinder()` 交给 `RuntimeInit`，将同一 ActivityThread 的 Handler 发布为 `sMainThreadHandler` 并核对主 Looper。后台线程在挂接期间提交带监听器的 SharedPreferences 变更时可向该 Handler 投递通知。会话同步处理请求，没有运行完整的主线程消息循环，不能保证已投递的回调执行。
 
 仅绑定时，包 Context 可以查询包名和 ApplicationInfo，`getApplicationContext()` 与 `ActivityThread.currentApplication()` 均为空。应用创建后仍可单独取得原始包 Context。`resolveApplicationContext()`、`readApplicationIdentity()` 和应用自己的静态字段保持各自的语义。仅绑定会话查询包 Context 不触发后续生命周期回调。
 

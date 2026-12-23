@@ -54,6 +54,7 @@ import java.security.Security;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 
 /** Protocol assertions for a signed APK in the single-installation ART test environment. */
@@ -222,8 +223,26 @@ public final class PackageIdentityApplication extends Application {
         SharedPreferences state = getSharedPreferences("attach_state", MODE_PRIVATE);
         int previous = state.getInt("attach_count", 0);
         int current = Math.addExact(previous, 1);
-        if (previous < 0 || !state.edit().putInt("attach_count", current).commit()
-                || state.getInt("attach_count", -1) != current) {
+        // A changed key with a live listener requires a post to ActivityThread's
+        // main Handler. Wait only for the writer, never for a main-thread callback.
+        SharedPreferences.OnSharedPreferenceChangeListener listener = (prefs, key) -> {
+            if (android.os.Looper.myLooper() != getMainLooper()) {
+                throw new AssertionError("preferences listener ran off the main thread");
+            }
+        };
+        FutureTask<Boolean> write = new FutureTask<>(
+                () -> state.edit().putInt("attach_count", current).commit());
+        state.registerOnSharedPreferenceChangeListener(listener);
+        boolean committed;
+        try {
+            new Thread(write, "preferences writer").start();
+            committed = write.get(10, TimeUnit.SECONDS);
+        } catch (Exception failure) {
+            throw new AssertionError("background preferences commit failed", failure);
+        } finally {
+            state.unregisterOnSharedPreferenceChangeListener(listener);
+        }
+        if (previous < 0 || !committed || state.getInt("attach_count", -1) != current) {
             throw new AssertionError("failed to commit attach count after " + previous);
         }
         System.out.println("DUCK_ART_USER_PREFERENCES_OK previous=" + previous + " current=" + current);
