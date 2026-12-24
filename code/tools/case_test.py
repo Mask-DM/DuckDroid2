@@ -2,7 +2,9 @@
 """Exercise the built case CLI, including its real ARM64 initialization worker."""
 
 import gzip
+import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -134,9 +136,9 @@ class CaseTest(unittest.TestCase):
         self.root = self.base / "任务 工作区"
         self.cli(self.base, "setup", self.root)
 
-    def cli(self, cwd, *args, expected=0):
+    def cli(self, cwd, *args, expected=0, preexec_fn=None):
         result = subprocess.run([sys.executable, "-B", self.duck, "case", *args], cwd=cwd,
-                                capture_output=True, encoding="utf-8", timeout=30)
+                                capture_output=True, encoding="utf-8", timeout=30, preexec_fn=preexec_fn)
         self.assertEqual(result.returncode, expected, result)
         if expected == 2:
             self.assertIn("usage:", result.stderr)
@@ -303,6 +305,308 @@ class CaseTest(unittest.TestCase):
         self.assertIn("current_inputs", changed["unavailable"])
         self.assertFalse(lib.exists())
 
+    def test_dependency_directories_track_current_inputs(self):
+        case = self.new("目录 依赖", "--demo")
+        manifest = case / "case.json"
+        config = json.loads(manifest.read_bytes())
+        libs = case / "inputs/libs"
+        (libs / "nested").mkdir(parents=True)
+        (libs / "a.so").write_bytes(b"alpha")
+        (libs / "nested/b.so").write_bytes(b"beta")
+        outside = case / "inputs/unrelated.txt"
+        outside.write_bytes(b"outside")
+        manifest.write_text(json.dumps(dict(config, dependency_dirs=["libs"])))
+
+        checked = self.cli(case, "check")
+        [summary] = checked["dependencies"]["directories"]
+        self.assertEqual((summary["name"], summary["entries"], summary["bytes"]), ("libs", 3, 9))
+        self.assertRegex(summary["digest"], "[0-9a-f]{64}")
+
+        first = self.cli(case, "run")
+        folder = Path(first["run_dir"])
+        recorded = first["directory_inputs"]
+        snapshot = folder / "dependencies.json"
+        self.assertEqual(recorded["snapshot"], "dependencies.json")
+        self.assertEqual(recorded["digest"], hashlib.sha256(snapshot.read_bytes()).hexdigest())
+        same = self.cli(case, "status", "--verify-inputs")
+        self.assertEqual(same["comparison"]["state"], "match")
+        self.assertEqual(same["comparison"]["changed_directories"], [])
+
+        # Undeclared files under inputs/ do not enter the comparison.
+        outside.write_bytes(b"changed outside")
+        (case / "inputs/other").mkdir()
+        (case / "inputs/other/c.txt").write_bytes(b"other")
+        self.assertEqual(self.cli(case, "status", "--verify-inputs")["comparison"]["state"], "match")
+
+        (libs / "a.so").write_bytes(b"ALPHA")
+        status = self.cli(case, "status", "--verify-inputs")["comparison"]
+        self.assertEqual(status["state"], "different")
+        self.assertEqual(status["changed_fields"], [])
+        self.assertEqual(status["changed_directories"],
+                         [dict(directory="libs", path="a.so", change="changed")])
+        (libs / "new.so").write_bytes(b"new")
+        (libs / "nested/b.so").unlink()
+        status = self.cli(case, "status", "--verify-inputs")["comparison"]
+        self.assertEqual(status["state"], "different")
+        self.assertEqual(status["changed_directories"], [
+            dict(directory="libs", path="a.so", change="changed"),
+            dict(directory="libs", path="nested/b.so", change="removed"),
+            dict(directory="libs", path="new.so", change="added"),
+        ])
+        (libs / "a.so").write_bytes(b"alpha")
+        (libs / "new.so").unlink()
+        (libs / "nested/b.so").write_bytes(b"beta")
+        self.assertEqual(self.cli(case, "status", "--verify-inputs")["comparison"]["state"], "match")
+
+        # A missing or unreadable declared directory keeps the history readable.
+        saved = (folder / "result.json").read_bytes()
+        moved = case / "inputs/libs-moved"
+        libs.rename(moved)
+        missing = self.cli(case, "status", "--verify-inputs")
+        self.assertTrue(missing["result"]["ok"])
+        self.assertEqual(missing["comparison"]["state"], "unavailable")
+        self.assertEqual(missing["comparison"]["unavailable"], ["current_directories"])
+        self.assertIsNone(missing["comparison"]["changed_directories"])
+        self.assertEqual((folder / "result.json").read_bytes(), saved)
+        moved.rename(libs)
+
+        fifo = libs / "pipe"
+        os.mkfifo(fifo)
+        try:
+            self.cli(case, "check", expected=1)
+            status = self.cli(case, "status", "--verify-inputs")["comparison"]
+            self.assertEqual(status["state"], "unavailable")
+            self.assertEqual(status["unavailable"], ["current_directories"])
+        finally:
+            fifo.unlink()
+        if os.geteuid() != 0:
+            libs.chmod(0)
+            try:
+                self.cli(case, "check", expected=1)
+            finally:
+                libs.chmod(0o755)
+
+        elsewhere = case / "inputs/elsewhere"
+        libs.rename(elsewhere)
+        libs.symlink_to(elsewhere, target_is_directory=True)
+        try:
+            self.cli(case, "check", expected=1)
+            status = self.cli(case, "status", "--verify-inputs")["comparison"]
+            self.assertEqual((status["state"], status["unavailable"]),
+                             ("unavailable", ["current_directories"]))
+        finally:
+            libs.unlink()
+            elsewhere.rename(libs)
+
+        # Records without a valid saved snapshot cannot report a match.
+        snapshot_bytes = snapshot.read_bytes()
+        result = json.loads(saved)
+        (folder / "result.json").write_text(json.dumps({k: v for k, v in result.items()
+                                                         if k != "directory_inputs"}), encoding="utf-8")
+        status = self.cli(case, "status", "--verify-inputs")["comparison"]
+        self.assertEqual((status["state"], status["unavailable"]),
+                         ("unavailable", ["recorded_directories"]))
+        self.assertIsNone(status["changed_directories"])
+        (folder / "result.json").write_bytes(saved)
+        snapshot.unlink()
+        status = self.cli(case, "status", "--verify-inputs")["comparison"]
+        self.assertEqual((status["state"], status["unavailable"]),
+                         ("unavailable", ["recorded_directories"]))
+        snapshot.write_bytes(b"{")
+        status = self.cli(case, "status", "--verify-inputs")["comparison"]
+        self.assertEqual((status["state"], status["unavailable"]),
+                         ("unavailable", ["recorded_directories"]))
+        tampered = json.loads(snapshot_bytes)
+        tampered["directories"][0]["entries"]["a.so"][2] = "0" * 64
+        snapshot.write_text(json.dumps(tampered), encoding="utf-8")
+        status = self.cli(case, "status", "--verify-inputs")["comparison"]
+        self.assertEqual((status["state"], status["unavailable"]),
+                         ("unavailable", ["recorded_directories"]))
+        snapshot.write_bytes(snapshot_bytes)
+        self.assertEqual(self.cli(case, "status", "--verify-inputs")["comparison"]["state"], "match")
+
+        for bad in ("libs", [1], ["/abs"], ["../x"], ["."], ["libs\n"], ["libs", "libs"],
+                    ["libs", "libs/nested"]):
+            manifest.write_text(json.dumps(dict(config, dependency_dirs=bad)), encoding="utf-8")
+            self.cli(case, "check", expected=1)
+        manifest.write_text(json.dumps(dict(config, dependency_dirs=["libs"])), encoding="utf-8")
+        self.cli(case, "check")
+        self.assertEqual(len(list((case / "runs").iterdir())), 1)
+
+    def dependency_demo(self):
+        case = self.new("目录 快照", "--demo")
+        folder = case / "inputs/A"
+        folder.mkdir()
+        (folder / "one").write_bytes(b"1")
+        manifest = case / "case.json"
+        config = dict(json.loads(manifest.read_bytes()), dependency_dirs=["A"])
+        manifest.write_text(json.dumps(config))
+        return case
+
+    def test_brief_status_selects_history_without_changing_it(self):
+        case = self.dependency_demo()
+        args = ("status", "--brief")
+        blank = self.cli(case, *args)
+        self.assertEqual(blank["comparison"]["state"], "no_run")
+        self.assertIsNone(blank["result"])
+        folder = Path(self.cli(case, "run")["run_dir"])
+        saved = folder / "result.json"
+        original = saved.read_bytes()
+        pending = case / "runs/99991231T235959.000000Z"
+        pending.mkdir()
+        incomplete = self.cli(case, *args)
+        self.assertEqual(incomplete["comparison"]["state"], "incomplete")
+        self.assertIsNone(incomplete["result"])
+        pick = (*args, "--run-id", folder.name)
+        matched = self.cli(case, *pick)
+        full = self.cli(case, "status", "--verify-inputs", "--run-id", folder.name)
+        for key in ("case_dir", "kit", "analysis_skill", "selected", "latest", "comparison"):
+            self.assertEqual(matched[key], full[key])
+        self.assertTrue(matched["result"]["ok"])
+        self.assertNotIn("inputs", matched["result"])
+        self.assertEqual(matched["comparison"]["state"], "match")
+        self.assertEqual(saved.read_bytes(), original)
+        self.assertEqual(set((case / "runs").iterdir()), {pending, folder})
+
+        # A valid historical failure is independent of today's input match.
+        saved.write_text(json.dumps(dict(json.loads(original), ok=False, worker_exit=1, finish="failed")))
+        failed = self.cli(case, *pick)
+        self.assertEqual(failed["comparison"]["state"], "match")
+        self.assertFalse(failed["result"]["ok"])
+        self.assertNotEqual(failed["next_check"], matched["next_check"])
+        self.cli(case, *args, "--run-id", "20000101T000000.000000Z", expected=1)
+
+    def test_brief_preserves_partial_differences_and_counts(self):
+        case = self.dependency_demo()
+        manifest = case / "case.json"
+        (case / "inputs/B").mkdir()
+        manifest.write_text(json.dumps(dict(json.loads(manifest.read_bytes()), dependency_dirs=["A", "B"])))
+        folder = Path(self.cli(case, "run")["run_dir"])
+        (case / "inputs/B").rmdir()
+        missing = self.cli(case, "status", "--brief")
+        self.assertEqual(missing["comparison"]["state"], "unavailable")
+        self.assertEqual(missing["comparison"]["directory_scope"]["unreadable"], ["B"])
+        for i in range(8):
+            (case / "inputs/A" / str(i)).touch()
+        brief = self.cli(case, "status", "--brief")
+        full = self.cli(case, "status", "--run-id", folder.name, "--verify-inputs")["comparison"]
+        comparison = brief["comparison"]
+        self.assertEqual(comparison["state"], "different")
+        self.assertEqual(comparison["unavailable"], ["current_directories"])
+        self.assertEqual(comparison["directory_scope"]["compared"], ["A"])
+        self.assertEqual(len(full["changed_directories"]), 8)
+        self.assertNotIn("omitted", full)
+        self.assertEqual(comparison["changed_directories"], full["changed_directories"][:3])
+        self.assertEqual(comparison["omitted"], {"changed_directories": 5})
+        self.assertIn(folder.name, brief["next_check"])
+
+    def test_dependency_partial_comparison(self):
+        case = self.dependency_demo()
+        manifest = case / "case.json"
+        config = json.loads(manifest.read_bytes())
+        a, b = case / "inputs/A/one", case / "inputs/B"
+        b.mkdir()
+        self.cli(case, "run")
+        a.write_bytes(b"2")
+        manifest.write_text(json.dumps(dict(config, dependency_dirs=["A", "B"])))
+
+        def check_change(fields):
+            comparison = self.cli(case, "status", "--verify-inputs")["comparison"]
+            self.assertEqual(comparison["state"], "different")
+            self.assertEqual(comparison["changed_fields"], fields)
+            self.assertEqual(comparison["changed_directories"],
+                             [dict(directory="A", path="one", change="changed")])
+            self.assertEqual(comparison["directory_scope"]["compared"], ["A"])
+            return comparison
+
+        with self.subTest(scope="added"):
+            added = check_change(["dependency_dirs"])
+            self.assertEqual(added["directory_scope"]["added"], ["B"])
+            self.assertNotIn("recorded_directories", added["unavailable"])
+
+        self.cli(case, "run")
+        a.write_bytes(b"3")
+        b.rmdir()
+        with self.subTest(scope="missing"):
+            self.assertIn("current_directories", check_change([])["unavailable"])
+
+        manifest.write_text(json.dumps(config))
+        with self.subTest(scope="removed"):
+            removed = check_change(["dependency_dirs"])
+            self.assertEqual(removed["directory_scope"]["removed"], ["B"])
+            self.assertEqual(removed["unavailable"], [])
+
+    def test_dependency_metadata_requires_exact_types_and_scope(self):
+        case = self.dependency_demo()
+        folder = Path(self.cli(case, "run")["run_dir"])
+        result = folder / "result.json"
+        original = json.loads(result.read_bytes())
+        record = original["directory_inputs"]
+        [entry] = record["directories"]
+        self.assertEqual((entry["entries"], entry["bytes"]), (1, 1))
+
+        def reject(metadata):
+            result.write_text(json.dumps(dict(original, directory_inputs=metadata)))
+            comparison = self.cli(case, "status", "--verify-inputs")["comparison"]
+            self.assertEqual(comparison["state"], "unavailable")
+            self.assertIn("recorded_directories", comparison["unavailable"])
+            self.assertIsNone(comparison["changed_directories"])
+
+        for entries in ([dict(entry, entries=True)], [dict(entry, bytes=1.0)],
+                        [dict(entry, entries=2)], [], [entry, dict(entry, name="B")]):
+            with self.subTest(entries=entries):
+                reject(dict(record, directories=entries))
+
+        # A matching file digest alone cannot establish a valid manifest or version.
+        snapshot = folder / "dependencies.json"
+        payload = json.loads(snapshot.read_bytes())
+        [directory] = payload["directories"]
+        for change in (dict(version=True), dict(directories=[directory, dict(directory, name="B")])):
+            with self.subTest(snapshot=list(change)):
+                data = json.dumps(dict(payload, **change)).encode("utf-8")
+                snapshot.write_bytes(data)
+                reject(dict(record, digest=hashlib.sha256(data).hexdigest()))
+
+    def test_dependency_write_failure_keeps_previous_run(self):
+        import errno
+        import resource
+
+        case = self.dependency_demo()
+        previous = self.cli(case, "run")["run_dir"]
+        for n in range(55):
+            (case / "inputs/A" / str(n)).touch()
+        self.cli(case, "check")
+
+        def limit_file_size():
+            resource.setrlimit(resource.RLIMIT_FSIZE, (4096, 4096))
+
+        failure = self.cli(case, "run", expected=1, preexec_fn=limit_file_size)
+        self.assertIn(os.strerror(errno.EFBIG), failure["error"])
+        self.assertEqual(list((case / "runs").iterdir()), [Path(previous)])
+        self.assertEqual(self.cli(case, "status")["selected"], previous)
+
+    def test_dependency_filename_encoding(self):
+        case = self.dependency_demo()
+        (case / "inputs/A/中文 文件").touch()
+        self.cli(case, "run")
+        (case / "inputs/A" / os.fsdecode(b"\xff")).touch()
+        with self.subTest(command="check"):
+            failure = self.cli(case, "check", expected=1)
+            self.assertIn("UTF-8", failure["error"])
+        with self.subTest(command="status"):
+            comparison = self.cli(case, "status", "--verify-inputs")["comparison"]
+            self.assertEqual(comparison["state"], "unavailable")
+            self.assertIn("current_directories", comparison["unavailable"])
+
+    def test_dependency_guidance(self):
+        case = self.new("使用说明", "--demo")
+        help_text = subprocess.check_output([sys.executable, "-B", self.duck, "case", "status", "--help"],
+                                            cwd=case, encoding="utf-8", timeout=30)
+        for source, text in (("help", help_text), ("AGENTS.md", (case / "AGENTS.md").read_text(encoding="utf-8"))):
+            with self.subTest(source=source):
+                self.assertIn("dependency_dirs", text)
+                self.assertIn("--brief", text)
+
     def test_setup_boundaries(self):
         source = self.base / "source"
         (source / "code/tools").mkdir(parents=True)
@@ -387,15 +691,25 @@ class CaseTest(unittest.TestCase):
         shared = self.base / "shared"
         shared.mkdir()
         shutil.copyfile(self.liblog, shared / "liblog.so")
+        (shared / "assets").mkdir()
+        assets = shared / "assets/data.bin"
+        assets.write_bytes(b"one")
         self.root = self.base / "another root"
         self.cli(self.base, "setup", self.root, "--shared", shared)
         case = self.new("shared")
         config = case / "case.json"
         settings = json.loads(config.read_bytes())
-        settings.update(library="@shared/liblog.so")
+        settings.update(library="@shared/liblog.so", dependency_dirs=["@shared/assets"])
         config.write_text(json.dumps(settings), encoding="utf-8")
         self.cli(case, "check")
         self.cli(case, "run")
+        self.assertEqual(self.cli(case, "status", "--verify-inputs")["comparison"]["state"], "match")
+        assets.write_bytes(b"two")
+        changed = self.cli(case, "status", "--verify-inputs")["comparison"]
+        self.assertEqual(changed["state"], "different")
+        self.assertEqual(changed["changed_directories"],
+                         [dict(directory="@shared/assets", path="data.bin", change="changed")])
+        assets.write_bytes(b"one")
         self.assertEqual(self.cli(case, "status", "--verify-inputs")["comparison"]["state"], "match")
         settings["library"] = "@shared/../kit/liblog.so"
         config.write_text(json.dumps(settings), encoding="utf-8")

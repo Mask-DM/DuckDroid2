@@ -5,11 +5,14 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import gzip
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
 import signal
+import stat
 import subprocess
+import tempfile
 import time
 import zlib
 
@@ -18,9 +21,10 @@ FILES = ("library", "rom_libc", "dex_loader", "property_file", "bind_snapshot", 
 DIRECTORIES = ("library_paths", "filesystem_roots")
 OPTIONS = set(FILES + DIRECTORIES) | {
     "package", "timeout", "dex_strings", "dex_context", "state_dirs", "jni_trace", "immutable_roots",
-    "insn_trace",
+    "insn_trace", "dependency_dirs",
 }
 DEFAULT_INSN_LIMIT = 0
+DEPENDENCY_SNAPSHOT = "dependencies.json"
 
 
 def digest(path):
@@ -48,6 +52,201 @@ def sequence(config, field):
     if not isinstance(values, list):
         raise ValueError(f"{field} must be an array")
     return values
+
+
+def check_name_encoding(name):
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError(f"Dependency filename must be UTF-8: {ascii(name)}") from None
+
+
+def dependency_specs(config):
+    """Validate declared directory scopes without touching the filesystem."""
+    specs = []
+    for value in sequence(config, "dependency_dirs"):
+        spec = text(value, "dependency_dirs")
+        if spec.startswith("@") and not spec.startswith("@shared/"):
+            raise ValueError(f"Unsupported dependency_dirs prefix: {spec}")
+        relative(spec[len("@shared/"):] if spec.startswith("@shared/") else spec, "dependency_dirs")
+        check_name_encoding(spec)
+        specs.append(spec)
+    names = set(specs)
+    if len(names) != len(specs):
+        raise ValueError("Duplicate dependency directory")
+    for name in specs:
+        if any(str(parent) in names for parent in Path(name).parents):
+            raise ValueError(f"Overlapping dependency directories: {name}")
+    return specs
+
+
+def dependency_directory(base, spec, shared):
+    if spec.startswith("@shared/"):
+        if not shared:
+            raise ValueError("This root has no configured shared inputs")
+        path = shared / spec[len("@shared/"):]
+    else:
+        path = base / spec
+    if path.resolve(strict=True) != path:
+        raise ValueError(f"Linked dependency directory not allowed: {spec}")
+    if not path.is_dir():
+        raise ValueError(f"Expected a directory: {path}")
+    return path
+
+
+def digest_entries(entries):
+    payload = json.dumps(entries, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("ascii")).hexdigest()
+
+
+def snapshot_directory(path):
+    entries = {}
+    total = 0
+
+    def fail(error):
+        raise error
+
+    for directory, dirs, names in os.walk(path, onerror=fail, followlinks=False):
+        current = Path(directory)
+        relative_dir = current.relative_to(path)
+        dirs.sort()
+        names.sort()
+        for name in dirs:
+            check_name_encoding(name)
+            item = current / name
+            if stat.S_ISLNK(item.lstat().st_mode):
+                raise ValueError(f"Linked entry in dependency directory: {item}")
+            entries[(relative_dir / name).as_posix()] = ["dir", 0, ""]
+        for name in names:
+            check_name_encoding(name)
+            item = current / name
+            info = item.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                raise ValueError(f"Linked entry in dependency directory: {item}")
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError(f"Unsupported entry in dependency directory: {item}")
+            entries[(relative_dir / name).as_posix()] = ["file", info.st_size, digest(item)]
+            total += info.st_size
+    return entries, total
+
+
+def dependency_snapshot(base, config, shared, *, unreadable=None):
+    """Only status may collect unreadable names and continue with other directories."""
+    directories = []
+    seen = set()
+    for spec in dependency_specs(config):
+        try:
+            path = dependency_directory(base, spec, shared)
+            info = path.stat()
+            identity = info.st_dev, info.st_ino
+            if identity in seen:
+                raise ValueError(f"Duplicate dependency directory: {spec}")
+            seen.add(identity)
+            entries, total = snapshot_directory(path)
+        except (OSError, ValueError, RuntimeError):
+            if unreadable is None:
+                raise
+            unreadable.append(spec)
+            continue
+        directories.append(dict(name=spec, entries=entries, bytes=total, digest=digest_entries(entries)))
+    return directories
+
+
+def snapshot_payload(directories):
+    payload = json.dumps(dict(version=1, directories=directories), ensure_ascii=True,
+                         sort_keys=True, separators=(",", ":")) + "\n"
+    return payload.encode("ascii")
+
+
+def read_dependency_snapshot(folder, result, required):
+    """Verify the snapshot saved with a run and return per-directory entries."""
+    recorded = result.get("directory_inputs")
+    if (not isinstance(recorded, dict) or recorded.keys() != {"snapshot", "digest", "directories"}
+            or recorded["snapshot"] != DEPENDENCY_SNAPSHOT
+            or not isinstance(recorded["digest"], str)
+            or not re.fullmatch("[0-9a-f]{64}", recorded["digest"])):
+        raise ValueError("Missing or invalid recorded directory metadata")
+    path = folder / DEPENDENCY_SNAPSHOT
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("Missing recorded dependency snapshot")
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != recorded["digest"]:
+        raise ValueError("Recorded dependency snapshot digest mismatch")
+
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("Duplicate key in dependency snapshot")
+        return fields
+
+    payload = json.loads(data.decode("ascii"), object_pairs_hook=unique_fields)
+    if (not isinstance(payload, dict) or payload.keys() != {"version", "directories"}
+            or type(payload["version"]) is not int or payload["version"] != 1
+            or not isinstance(payload["directories"], list)):
+        raise ValueError("Invalid dependency snapshot")
+    stored = {}
+    summaries = {}
+    for item in payload["directories"]:
+        if (not isinstance(item, dict) or item.keys() != {"name", "entries", "bytes", "digest"}
+                or not isinstance(item["name"], str) or not isinstance(item["entries"], dict)
+                or type(item["bytes"]) is not int or item["bytes"] < 0
+                or item["digest"] != digest_entries(item["entries"])):
+            raise ValueError("Invalid dependency snapshot directory")
+        if item["name"] in stored:
+            raise ValueError("Duplicate dependency snapshot directory")
+        total = 0
+        for key, entry in item["entries"].items():
+            if (not isinstance(key, str) or not isinstance(entry, list) or len(entry) != 3
+                    or entry[0] not in ("file", "dir") or type(entry[1]) is not int or entry[1] < 0
+                    or not isinstance(entry[2], str)):
+                raise ValueError("Invalid dependency snapshot entry")
+            check_name_encoding(key)
+            if entry[0] == "dir" and (entry[1] != 0 or entry[2] != ""):
+                raise ValueError("Invalid dependency snapshot entry")
+            if entry[0] == "file":
+                if not re.fullmatch("[0-9a-f]{64}", entry[2]):
+                    raise ValueError("Invalid dependency snapshot entry")
+                total += entry[1]
+        if total != item["bytes"]:
+            raise ValueError("Dependency snapshot byte count mismatch")
+        stored[item["name"]] = item["entries"]
+        summaries[item["name"]] = dict(name=item["name"], entries=len(item["entries"]),
+                                       bytes=item["bytes"], digest=item["digest"])
+    recorded_directories = recorded["directories"]
+    if not isinstance(recorded_directories, list):
+        raise ValueError("Invalid recorded directory metadata")
+    recorded_map = {}
+    for item in recorded_directories:
+        if (not isinstance(item, dict) or item.keys() != {"name", "entries", "bytes", "digest"}
+                or not isinstance(item["name"], str) or type(item["entries"]) is not int
+                or type(item["bytes"]) is not int):
+            raise ValueError("Invalid recorded directory metadata")
+        if item["name"] in recorded_map:
+            raise ValueError("Duplicate recorded directory metadata")
+        recorded_map[item["name"]] = item
+    # Verify the entire historical scope before comparing any common directories.
+    if len(stored) != len(required) or stored.keys() != set(required):
+        raise ValueError("Dependency snapshot disagrees with the run manifest")
+    if recorded_map != summaries:
+        raise ValueError("Recorded directory metadata disagrees with snapshot")
+    return stored
+
+
+def compare_directory_snapshots(previous, current, names):
+    changed = []
+    for name in names:
+        old, new = previous[name], current[name]
+        for path in sorted(old.keys() | new.keys()):
+            if path not in old:
+                change = "added"
+            elif path not in new:
+                change = "removed"
+            elif old[path] != new[path]:
+                change = "changed"
+            else:
+                continue
+            changed.append(dict(directory=name, path=path, change=change))
+    return changed
 
 
 def validate_insn_trace(options):
@@ -153,6 +352,7 @@ def prepare(base, config, kit, shared):
             command.append(value)
     for directory in sequence(config, "state_dirs"):
         relative(text(directory, "state_dirs"), "state_dirs")
+    dependency_specs(config)
     return command, hashes
 
 
@@ -238,14 +438,28 @@ def summarize(folder, result):
         raise RuntimeError("Missing successful init/finish in monitor output")
 
 
-def run(runs, config, command, report, isolated_command, save):
+def run(runs, config, command, report, isolated_command, save, dependencies=None):
     folder = runs / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
-    folder.mkdir(mode=0o711)
-    if os.geteuid() == 0:
-        folder.chmod(0o711)
     start = time.monotonic()
     result = dict(ok=False, run_dir=str(folder), inputs=report["inputs"], worker_exit=None,
                   strict_jni=True, kit=str(Path(command[0]).parent))
+    # Only publish a selectable run after both input records have been written.
+    # The caller holds the case lock, so another CLI cannot claim this ID.
+    with tempfile.TemporaryDirectory(dir=runs, prefix=".pending-") as pending:
+        staged = Path(pending)
+        save(staged / "case.json", config)
+        if dependencies is not None:
+            data = snapshot_payload(dependencies)
+            (staged / DEPENDENCY_SNAPSHOT).write_bytes(data)
+            result["directory_inputs"] = dict(
+                snapshot=DEPENDENCY_SNAPSHOT, digest=hashlib.sha256(data).hexdigest(),
+                directories=[dict(name=item["name"], entries=len(item["entries"]), bytes=item["bytes"],
+                                  digest=item["digest"]) for item in dependencies])
+        if os.geteuid() == 0:
+            staged.chmod(0o711)
+        if os.path.lexists(folder):
+            raise FileExistsError(f"Run already exists: {folder}")
+        staged.rename(folder)
     try:
         state, monitor = folder / "state", folder / "monitor"
         state.mkdir(mode=0o700)
@@ -277,7 +491,6 @@ def run(runs, config, command, report, isolated_command, save):
         if config.get("jni_trace"):
             prefix.append("DUCKEMU_JNI_TRACE=1")
         command += ["--filesystem-write-root", str(state), "--init-monitor", str(monitor)]
-        save(folder / "case.json", config)
         with (folder / "stdout.log").open("xb") as out, (folder / "stderr.log").open("xb") as err:
             with subprocess.Popen(prefix + command, cwd=folder, start_new_session=True, stdin=subprocess.DEVNULL,
                                   stdout=out, stderr=err) as child:

@@ -58,12 +58,19 @@ python3 -B "$DUCK" case status
 
 ## 接手已有案例
 
-在指定案例中使用当前套件。默认选择最近一次运行，用户提供了运行编号时用 `--run-id` 直接选择那次记录。下例中的编号须替换为本案例 `runs/` 下的实际目录名。
+在指定案例中使用选定套件。Flash 或上下文有限的客户端先读取简报。省略编号时默认选择最近一次运行。用户指定编号时，从第一条查询开始就传 `--run-id`。下例的编号须替换为本案例 `runs/` 下的实际目录名。
 
 ```sh
-python3 -B "$DUCK" case status --verify-inputs
 RUN_ID=20250101T120000.000000Z
-python3 -B "$DUCK" case status --run-id "$RUN_ID" --verify-inputs
+python3 -B "$DUCK" case status --brief --run-id "$RUN_ID"
+```
+
+`--brief` 自动执行 `--verify-inputs` 的核对。它保留套件、案例和所选运行路径，`result` 只列已有的执行状态、退出码、JNI 返回和计数。`next_check` 给出下一项只读核对建议。变化列表及 `directory_scope` 中的每个列表最多展示 3 项，`comparison.omitted` 按字段名给出省略数量。`unavailable` 始终完整保留。简报不限制跟踪采集，不截断原始记录，也不降低目录校验范围。
+
+假设 `changed_directories` 显示 3 项，`comparison.omitted` 中的 `changed_directories` 为 5，代表已确认 8 项路径变化。需要完整列表或原始摘要时保持套件和所选编号一致，使用以下命令。
+
+```sh
+python3 -B "$DUCK" case status --verify-inputs --run-id "$RUN_ID"
 ```
 
 先检查 `case_dir`、`kit` 和 `selected`。`latest` 始终指按编号排序最后的运行，`result` 和 `comparison` 属于 `selected`。`runs` 只统计符合运行编号格式的条目，其他条目数见 `ignored_entries`。指定记录缺失、路径为符号链接、结果目录不符或成功状态与退出码、结束状态、JNI 诊断冲突时，命令报错，不自动换用其他记录。
@@ -75,11 +82,11 @@ python3 -B "$DUCK" case status --run-id "$RUN_ID" --verify-inputs
 | `different` | 清单或文件内容至少一处有差异 | 先列变化项，原结论只适用于所选记录 |
 | `not_verified` | 两份清单一致，文件内容未核对 | 需要关联当前输入时追加 `--verify-inputs` |
 | `unavailable` | 无法完成核对且没有已知差异 | 查看 `unavailable`，当前输入缺失时用 `case check` 查明原因 |
-| `match` | 清单、Worker、显式文件摘要一致 | 另查原结果和目录依赖，注明使用的是历史记录 |
+| `match` | 清单、Worker、显式文件和已声明目录依赖一致 | 另查原结果与未声明的目录依赖，注明使用的是历史记录 |
 
-默认只按 JSON 字段比较两份 `case.json`，忽略排版和对象键顺序，保留类型、数组顺序和省略字段的差异。`--verify-inputs` 复用 `case check` 校验和摘要计算。`changed_fields` 与 `changed_inputs` 只列变化的顶层字段名和文件角色，`[]` 表示比较后未见差异，`null` 表示该项没有比较。即使已有差异，`unavailable` 仍列出无法核对的部分，包括当前或历史清单（`current_manifest`、`run_manifest`）及当前或已记录的文件摘要（`current_inputs`、`recorded_inputs`）。没有结果时只提供 `state`。
+默认只按 JSON 字段比较两份 `case.json`，忽略排版和对象键顺序，保留类型、数组顺序和省略字段的差异。`--verify-inputs` 复用 `case check` 校验和摘要计算。`changed_fields` 与 `changed_inputs` 只列变化的顶层字段名和文件角色，`changed_directories` 列出声明目录内变化的相对路径（见[声明目录依赖](#声明目录依赖)），`[]` 表示比较后未见差异，`null` 表示该项没有比较。即使已有差异，`unavailable` 仍列出无法核对的部分，包括当前或历史清单（`current_manifest`、`run_manifest`）、当前或已记录的文件摘要（`current_inputs`、`recorded_inputs`）以及当前或已记录的目录快照（`current_directories`、`recorded_directories`）。没有结果时 `comparison` 只提供 `state`。
 
-`ok` 和退出码 0 表示查询完成。`result.ok` 仅描述原运行，`result=null` 表示没有结果。`match` 也可能对应一次失败的运行。目录树、隐式平台依赖、工具脚本和运行时行为未做等价性检查。查询不会执行库、追加运行或更改案例。
+`ok` 和退出码 0 表示查询完成。`result.ok` 仅描述原运行，`result=null` 表示没有结果。`match` 也可能对应一次失败的运行。未声明的目录树、隐式平台依赖、工具脚本和运行时行为未做等价性检查。查询不会执行库、追加运行或更改案例。
 
 ## 换成自己的 SO
 
@@ -105,7 +112,7 @@ python3 -B "$DUCK" case run
 python3 -B "$DUCK" case status
 ```
 
-`check` 检查清单、路径、文件及基本 ELF 头，并报告 Worker 和显式输入文件的 SHA-256。目录树内容、实际 DEX 解析、动态依赖、降权后的访问和 JNI 行为需要运行验证。文件路径以 `inputs/` 为基准，禁止宿主绝对路径、符号链接和 `..`。`@platform/liblog.so` 仅供演示。字段名、取值和路径由程序校验，不接受额外的命令行片段。`timeout` 单位为秒，范围 1 至 3600。
+`check` 检查清单、路径、文件及基本 ELF 头，并报告 Worker 和显式输入文件的 SHA-256；声明了 `dependency_dirs` 时同时报告目录快照统计。未声明目录树的内容、实际 DEX 解析、动态依赖、降权后的访问和 JNI 行为需要运行验证。文件路径以 `inputs/` 为基准，禁止宿主绝对路径、符号链接和 `..`。`@platform/liblog.so` 仅供演示。字段名、取值和路径由程序校验，不接受额外的命令行片段。`timeout` 单位为秒，范围 1 至 3600。
 
 ## 读取一次运行的 JNI 诊断
 
@@ -151,7 +158,27 @@ python3 -B "$DUCK" case jni "$RUN_ID"
 }
 ```
 
-`inputs/android15/system/framework/framework.jar` 在客体中对应 `/system/framework/framework.jar`。清单中的字段快照提供字符串，字符串所指的文件仍需挂载。只读根和库搜索目录不做整树摘要，复现实验时应另外保存所选版本的文件清单。
+`inputs/android15/system/framework/framework.jar` 在客体中对应 `/system/framework/framework.jar`。清单中的字段快照提供字符串，字符串所指的文件仍需挂载。只读根和库搜索目录默认不做整树摘要；需要核对其中部分目录时，用 `dependency_dirs` 声明具体子目录，其余未声明部分仍需另行保存版本清单。
+
+## 声明目录依赖
+
+`library_paths`、`filesystem_roots` 等目录字段只校验目录存在，不记录目录树内容。需要核对其中一部分文件时，在 `case.json` 顶层加入 `dependency_dirs`，只声明真正影响本次判断的子目录：
+
+```json
+{
+  "package": "org.example.app",
+  "library": "target.so",
+  "dependency_dirs": ["libs", "@shared/rom15/system/framework"]
+}
+```
+
+- 每项为 `inputs/` 下的相对目录，`@shared/` 前缀指向共享输入目录。禁止绝对路径、`..`、符号链接、重复或相互包含的目录。该字段只在宿主侧核对，不向 Worker 传参。
+- `case check` 扫描声明目录，输出 `dependencies.directories` 中的名称、条目数、字节数与摘要。缺失、不可读、符号链接、特殊文件或不能按 UTF-8 解码的文件名都会使检查失败。
+- `case run` 在临时目录写入 `case.json` 和 `dependencies.json`，两者写入完成后才以运行编号发布目录。扫描或写入快照失败时，不会新增可选运行。发布后的执行失败保留原始记录。快照包含相对路径、类型、大小和内容摘要，`result.json` 的 `directory_inputs` 记录快照文件、整体摘要和目录统计。
+- `case status --verify-inputs` 先依据历史清单校验快照与统计的类型、目录集合和摘要。历史快照缺失或不一致时，`unavailable` 包含 `recorded_directories`，不使用该快照计算变化。没有声明目录的旧记录照常可读。
+- 两份清单可读、目录声明与历史快照校验成功，且至少一份清单声明了目录时，`directory_scope` 中的 `added` 和 `removed` 表示两次声明范围的增减，`compared` 列出共同且已核对的目录，`unreadable` 列出当前无法读取或未通过检查的目录。当前目录无法核对时另报 `current_directories`。已知差异优先保留，`different` 可以伴随非空的 `unavailable`。
+- `changed_directories` 每项含 `directory`、`path` 和 `change`（`added`、`removed`、`changed`）。`[]` 表示已核对的目录没有路径变化，`null` 表示未比较任何目录。只修改声明范围外且未作为显式输入的文件不会改变结果。新增目录声明本身不会被误报成历史快照丢失。
+- 声明目录会逐文件计算 SHA-256，只声明确实需要的子目录，不要直接指向整套系统树。`match` 仍只覆盖已声明的范围。
 
 ## 如何读结果
 
@@ -164,7 +191,7 @@ python3 -B "$DUCK" case jni "$RUN_ID"
 
 ## AI 分析技能
 
-在选定案例中按[接手已有案例](#接手已有案例)核对所选记录。返回的 `analysis_skill` 是当前套件下 `.agents/skills/duckdroid2-analysis/SKILL.md` 的绝对路径，可交给 AI 只读使用。套件不带该文件时省略此字段。新案例的 `AGENTS.md` 也指向创建时的技能，切换套件后以当前查询为准。旧案例不需要重新创建，状态查询不会改写案例或触发运行。
+在选定案例中按[接手已有案例](#接手已有案例)核对所选记录。需要简报时执行 `python3 -B "$DUCK" case status --brief`，指定记录时加 `--run-id`。返回的 `analysis_skill` 是当前套件下 `.agents/skills/duckdroid2-analysis/SKILL.md` 的绝对路径，可交给 AI 只读使用。套件不带该文件时省略此字段。新案例的 `AGENTS.md` 也指向创建时的技能，切换套件后以当前查询为准。旧案例不需要重新创建，状态查询不会改写案例或触发运行。
 
 可直接要求 AI “读取 `analysis_skill` 指向的技能，只核对我指定的两次运行。先列出哪些条件相同，再找一条能区分两种解释的证据。报告实际观察、反例和剩余未知。” 已启用技能发现的环境也可用 `$duckdroid2-analysis`。技能复用 `duck.py`，没有第二套执行命令。
 

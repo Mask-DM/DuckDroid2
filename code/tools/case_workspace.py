@@ -37,7 +37,9 @@ def add_parser(sub):
     status = actions.add_parser("status", help="Compare the current manifest with one saved run without executing it")
     status.add_argument("--run-id", type=run_id, help="Select an existing run ID instead of the latest run")
     status.add_argument("--verify-inputs", action="store_true",
-                        help="Also compare SHA-256 of the worker and explicit input files, excluding directory trees")
+                        help="Verify worker, explicit input files and declared dependency_dirs")
+    status.add_argument("--brief", action="store_true",
+                        help="Compact read-only summary and next check (implies --verify-inputs)")
     jni = actions.add_parser("jni", help="Summarize JNI diagnostics and observed exception states from one run")
     jni.add_argument("run_id", help="Run directory name within this case, e.g. 20250101T120000.000000Z")
     remove = actions.add_parser("remove", help="From the task root, preview removal of one case")
@@ -151,9 +153,11 @@ def create(path, demo, cli):
             f"唯一工作目录为 `{path}`。先核对 pwd，再读 case.json 和 reports/ 下的结论。"
             "不要更改工作目录标识、重新 setup、另建同名任务或自动选择其他目录。\n\n"
             f"{guidance}"
-            "1. 用 `" + command + " status --verify-inputs` 核对当前案例。指定历史记录时追加 `--run-id 运行编号`。"
-            "先核对 case_dir 和 selected，再分别看 comparison.state 和 result.ok。"
-            "输入匹配只覆盖清单、Worker 和显式文件。缺失记录时不回退到较早的成功结果。\n"
+            "1. 在本目录执行 `" + command + " status --brief`。指定历史记录时追加 `--run-id 运行编号`。"
+            "先核对 case_dir、kit 和 selected。分别报告查询 ok、comparison.state、历史 result.ok。"
+            "核对范围仅含清单、Worker、显式文件和 dependency_dirs 声明的目录。"
+            "同时保留已知差异与 comparison.unavailable。comparison.omitted 非空时按 next_check 查看完整明细。"
+            "只读交接不执行 run，不改清单，不切换记录。\n"
             "2. 原始输入放 inputs/，外部共享输入只读。根据已有证据更新 case.json。"
             "不要启动 APK、模拟器或额外服务，不伪造对象、返回值或方法体。\n"
             "3. 需要新执行时，依次执行 `" + command + " check` 和 `" + command + " run`。"
@@ -232,6 +236,47 @@ def shared_inputs(root, marker):
     return None
 
 
+def compare_dependencies(path, folder, result, marker, current, previous, unavailable):
+    """Validate history against its own manifest before comparing the common scope."""
+    from case_runner import (compare_directory_snapshots, dependency_snapshot, dependency_specs,
+                             read_dependency_snapshot)
+
+    try:
+        old = set(dependency_specs(previous))
+        if not old and "directory_inputs" in result:
+            raise ValueError("Unexpected directory metadata")
+        stored = read_dependency_snapshot(folder, result, old) if old else {}
+    except (OSError, ValueError, RuntimeError):
+        unavailable.append("recorded_directories")
+        return None, None
+    try:
+        new = set(dependency_specs(current))
+    except ValueError:
+        unavailable.append("current_directories")
+        return None, None
+    if not old and not new:
+        return None, None
+
+    scope = dict(added=sorted(new - old), removed=sorted(old - new), compared=[], unreadable=[])
+    if not new:
+        return None, scope
+    shared = None
+    if any(name.startswith("@shared/") for name in new):
+        try:
+            shared = shared_inputs(path.parent, marker)
+        except (OSError, ValueError, RuntimeError):
+            # The scanner reports each unavailable shared directory and still checks local ones.
+            shared = None
+    snapshots = dependency_snapshot(path / "inputs", current, shared, unreadable=scope["unreadable"])
+    if scope["unreadable"]:
+        unavailable.append("current_directories")
+    actual = {item["name"]: item["entries"] for item in snapshots}
+    scope["compared"] = sorted(old & actual.keys())
+    if not scope["compared"]:
+        return None, scope
+    return compare_directory_snapshots(stored, actual, scope["compared"]), scope
+
+
 def compare_run(path, folder, result, kit, marker, verify_inputs):
     from case_runner import FILES, prepare
 
@@ -246,7 +291,7 @@ def compare_run(path, folder, result, kit, marker, verify_inputs):
 
     current = manifest(path, "current_manifest")
     previous = manifest(folder, "run_manifest")
-    fields = inputs = None
+    fields = inputs = directories = scope = None
     if current is not None and previous is not None:
         # JSON type matters (in Python, True == 1). Ignore object order and whitespace.
         fields = sorted(k for k in current.keys() | previous.keys()
@@ -266,7 +311,8 @@ def compare_run(path, folder, result, kit, marker, verify_inputs):
                 unavailable.append("current_inputs")
             else:
                 inputs = sorted(k for k in actual.keys() | recorded.keys() if actual.get(k) != recorded.get(k))
-    if fields or inputs:
+        directories, scope = compare_dependencies(path, folder, result, marker, current, previous, unavailable)
+    if fields or inputs or directories:
         state = "different"
     elif unavailable:
         state = "unavailable"
@@ -274,7 +320,50 @@ def compare_run(path, folder, result, kit, marker, verify_inputs):
         state = "not_verified"
     else:
         state = "match"
-    return dict(state=state, changed_fields=fields, changed_inputs=inputs, unavailable=unavailable)
+    comparison = dict(state=state, changed_fields=fields, changed_inputs=inputs,
+                      changed_directories=directories, unavailable=unavailable)
+    if scope is not None:
+        comparison["directory_scope"] = scope
+    return comparison
+
+
+def brief_status(report):
+    """Project the verified result. Never select a different run or hide missing evidence."""
+    comparison = report["comparison"]
+    result = report["result"]
+    if result is not None:
+        keys = ("ok", "finish", "worker_exit", "jni_on_load", "jni_registered", "jni_diagnostics")
+        report["result"] = {key: result[key] for key in keys if key in result}
+
+    omitted = {}
+    limit = 3
+    for prefix, fields in (("", comparison), ("directory_scope.", comparison.get("directory_scope", {}))):
+        for key, values in fields.items():
+            if key != "unavailable" and isinstance(values, list) and len(values) > limit:
+                omitted[prefix + key] = len(values) - limit
+                fields[key] = values[:limit]
+    if omitted:
+        comparison["omitted"] = omitted
+
+    state = comparison["state"]
+    if state == "no_run":
+        hint = "没有历史运行。仅核对当前 case.json 与已有报告。"
+    elif state == "incomplete":
+        hint = "所选记录缺少 result.json。保留该编号，不能判定原运行结果。"
+    elif state == "different":
+        hint = "对照当前与所选运行的 case.json 及输入差异。历史结果仅适用于所选记录。"
+    elif state == "unavailable":
+        hint = "按 unavailable 核对所选记录和当前输入，不能判定一致。"
+    elif not result["ok"]:
+        hint = "输入在核对范围内一致，原运行失败。查看所选运行的 result.json 和 stderr.log。"
+    else:
+        hint = "所选历史运行通过。引用所选编号、核对范围和 result.json，不推断当前执行结果。"
+    if state == "different" and comparison["unavailable"]:
+        hint += "另有未核对项，保留已知差异。"
+    if omitted:
+        ident = Path(report["selected"]).name
+        hint += f"有省略项。用 case status --verify-inputs --run-id {ident} 查看完整明细。"
+    report["next_check"] = hint
 
 
 def case_status(args, report, path, kit, marker):
@@ -300,13 +389,14 @@ def case_status(args, report, path, kit, marker):
         return
     result = read(saved)
     validate_run_result(folder, result)
-    report.update(result=result, comparison=compare_run(path, folder, result, kit, marker, args.verify_inputs))
+    report.update(result=result, comparison=compare_run(path, folder, result, kit, marker,
+                                                        args.verify_inputs or args.brief))
 
 
 def execute(args, report, kit, isolated_command):
     if not sys.platform.startswith("linux"):
         raise RuntimeError("Use Linux or WSL for case workspaces")
-    from case_runner import prepare, run
+    from case_runner import dependency_snapshot, prepare, run
     operation = args.operation
     report.update(operation=operation, kit=str(kit))
     cli = kit / "duck.py"
@@ -351,10 +441,17 @@ def execute(args, report, kit, isolated_command):
             return
         if operation == "status":
             case_status(args, report, path, kit, marker)
+            if args.brief:
+                brief_status(report)
             return
         shared = shared_inputs(root, marker)
         config = read(path / "case.json")
         command, inputs = prepare(path / "inputs", config, kit, shared)
         report.update(inputs=inputs)
+        dependencies = dependency_snapshot(path / "inputs", config, shared) if config.get("dependency_dirs") else None
+        if dependencies is not None:
+            report["dependencies"] = dict(directories=[
+                dict(name=item["name"], entries=len(item["entries"]), bytes=item["bytes"], digest=item["digest"])
+                for item in dependencies])
         if operation == "run":
-            run(path / "runs", config, command, report, isolated_command, save)
+            run(path / "runs", config, command, report, isolated_command, save, dependencies)

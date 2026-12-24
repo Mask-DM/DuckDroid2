@@ -7,12 +7,16 @@ description: 用 DuckDroid2 复核独立 ARM64 SO、JNI 初始化和 VM/VMP 解�
 
 先明确用户要判断的对象、执行阶段和可观察结果。用户指定 SO 时，以该文件在指定条件下的执行为主证据。自编测试用于隔离问题和验证工具，单独列出覆盖范围。
 
-## 接手时先核对所选记录
+## 只读接手 · Flash 快速路径
 
-1. 在用户指定的案例目录确认 `pwd`，读本例 `AGENTS.md`、`case.json` 及相关报告。`DUCK` 指向用户选定套件的 `duck.py`。不要自动发现其他案例、重新 setup 或把工作数据放入框架。
-2. 执行 `python3 -B "$DUCK" case status --verify-inputs`。用户已指定某次运行时追加 `--run-id "$RUN_ID"`。核对 `case_dir`、`kit`、`selected`，用 `selected` 关联证据。`latest` 仅表示最近的编号。
-3. 分别判断查询是否成功、哪些条件一致、原运行是否通过。`comparison.state=match` 仅覆盖清单、Worker 和显式文件。目录树和隐式依赖另行核实。`result.ok` 描述历史执行，不能用顶层 `ok` 代替。
-4. 看到 `different` 时列出 `changed_fields` 和 `changed_inputs`，并检查 `unavailable`。`not_verified`、`unavailable`、`incomplete` 或 `no_run` 时保留未知项。没有当前证据也可分析指定历史记录，结论注明所属条件。只读任务不触发新执行。旧套件缺少这些字段时，手动核对两份清单及 `case check` 的摘要。
+1. 在指定案例目录核对 `pwd`、`AGENTS.md`。`DUCK` 指向选定套件的 `duck.py`。先执行 `python3 -B "$DUCK" case status --brief`。用户指定编号时在这条命令上追加 `--run-id "$RUN_ID"`。旧套件不支持简报时改用 `--verify-inputs`，保持编号不变。
+2. 核对 `case_dir`、`kit`、`selected`。只用 `selected` 关联证据。`latest` 可能是另一次运行。查询失败先读错误，不换目录或套件，不自动建案例、复跑或改清单。
+3. 分开报告三件事。顶层 `ok` 仅表示查询成功。`comparison.state` 表示输入比较。`result.ok` 表示原运行是否通过，`result=null` 时没有可判定的执行结果。`match` 与历史失败可以同时成立。
+4. 已知变化和 `unavailable` 同时保留。`directory_scope` 区分声明增减、已比较和当前不可读目录。`changed_directories=null` 表示没做路径比较。`comparison.omitted` 给出各项省略数。需要完整明细时执行 `python3 -B "$DUCK" case status --verify-inputs --run-id "$RUN_ID"`，编号取自所选目录名。
+
+`match` 只覆盖清单、Worker、显式文件与 `dependency_dirs` 的声明范围。`no_run`、`incomplete`、`not_verified`、`unavailable` 都不能证明匹配。简报里的 `next_check` 只建议下一项只读核对。用户仅要求交接时，到此给出所选编号、三项判断、已知变化、缺失证据和下一项检查。不要展开整份日志。
+
+需要继续时先写出一个问题和可区分的预期，再读对应证据。相同条件下重复查询没有增加信息时，换验证方法或报告具体缺口。易混情况见[接手反例](references/evidence.md#接手反例)。
 
 ## 确定证据属于谁
 

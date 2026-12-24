@@ -1,9 +1,12 @@
 # 证据核对与复现实验
 
-## 接手时的两个反例
+## 接手反例
 
 - 平台演示库在 `timeout=120` 时通过。改为 `121` 后，各文件摘要不变，`changed_fields` 只有 `timeout`。可以报告曾在 120 秒预算下通过，不能称当前清单已通过。
 - 在同一输入路径换用另一份有效库，清单仍然相同。只有核对文件摘要才能看出 `changed_inputs` 中的 `library`。反过来，若两份输入一致而原运行失败，`match` 和 `result.ok=false` 可以同时成立。
+- A、B 都在 `dependency_dirs` 中。A 的文件变了，B 不可读。保留 A 的变化和 `directory_scope.unreadable` 中的 B。`different` 与 `unavailable=["current_directories"]` 可同时出现。若 B 是本次才声明，查看 `directory_scope.added`，历史未声明 B 本身不代表快照损坏。
+- `changed_directories=[]` 只表示已比较的目录未见路径变化。`null` 表示没有可比较的目录。`recorded_directories` 提示历史快照、清单或统计无法核对，不能引用其内容判定目录一致。
+- 简报列出 3 条路径并报告 `omitted.changed_directories=5`，已知差异共 8 条。用同一套件和所选编号请求完整输出。采集范围不随简报变化。
 
 ## 判断独立 SO 的结束状态
 
