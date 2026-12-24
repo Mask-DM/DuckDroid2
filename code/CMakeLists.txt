@@ -133,6 +133,7 @@ add_library(duckemu_runtime STATIC
   src/runtime/jni/refs/ref_table.cpp
   src/runtime/jni/world/art_process.cpp
   src/runtime/jni/world/java_world.cpp
+  src/runtime/jni/world/verified_archive.cpp
   src/runtime/jni/dex/dex_declarations.cpp
   src/runtime/loader/bionic/shared_globals.cpp
   src/runtime/loader/elf/elf_image.cpp
@@ -195,6 +196,15 @@ target_link_libraries(duckemu_runtime PUBLIC
   Threads::Threads
 )
 target_link_libraries(duckemu_runtime PRIVATE duckemu_android_libraries ZLIB::ZLIB)
+# Optional only for SDK-verified, offline APK inputs. Other builds reject that option.
+find_package(OpenSSL 3 QUIET COMPONENTS Crypto)
+if(OpenSSL_FOUND)
+  target_link_libraries(duckemu_runtime PRIVATE OpenSSL::Crypto)
+  set_source_files_properties(src/runtime/jni/world/verified_archive.cpp
+    PROPERTIES COMPILE_DEFINITIONS DUCKEMU_ARCHIVE_DIGESTS=1)
+else()
+  message(STATUS "OpenSSL 3 Crypto not found: --verified-archive unavailable")
+endif()
 if(DUCKEMU_ENABLE_TRACE)
   target_link_libraries(duckemu_runtime PUBLIC PkgConfig::DUCKEMU_CAPSTONE)
 endif()
@@ -334,6 +344,10 @@ add_dependencies(duckemu_mcp duckemu_worker)
 # The installed_art case invokes only this packaged installation entry point.
 foreach(module apk_install apk_module apk_manifest android_environment)
   configure_file("tools/mcp/${module}.py" "mcp/${module}.py" COPYONLY)
+endforeach()
+foreach(tool duck.py mcp/VerifiedArchive.java art/dex.py art/exit_diagnostics.py adb/activity.py adb/art_peer.py adb/emulator.py adb/observe.py
+             adb/compare.py adb/jni_flow.py adb/method_trace.py adb/observation_html.py trace_viewer/cortex.py)
+  configure_file("tools/${tool}" "${tool}" COPYONLY)
 endforeach()
 duckemu_set_warnings(duckemu_mcp)
 

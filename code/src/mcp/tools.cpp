@@ -2444,6 +2444,11 @@ Json prepareSchema()
 		}
 		for (const auto &argument : own->items())
 		{
+			if (argument.value().is_object())
+			{
+				properties[argument.key()] = argument.value();
+				continue;
+			}
 			std::string description = name + ": " + argument.value().get<std::string>();
 			const auto earlier = properties.find(argument.key());
 			if (earlier != properties.end())

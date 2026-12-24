@@ -2011,7 +2011,8 @@ void testArtDemand() {
     CHECK(events.empty());
     auto missing = art.hasMethod("fixture/Owner$Nested", "first", "()V", false);
     auto unsupported = art.hasMethod("fixture/Other", "second", "()V", false);
-    CHECK(missing.ok() && !missing.value() && unsupported.ok() && !unsupported.value());
+    CHECK(missing.ok() && !missing.value());
+    CHECK(!unsupported.ok() && unsupported.error().code == ErrorCode::Unsupported);
     auto thrown = art.call("fixture/Owner", "test", "()V", {}, {});
     CHECK(thrown.ok() && std::holds_alternative<ManagedThrow>(thrown.value()));
     CHECK(!art.applicationContext().ok());

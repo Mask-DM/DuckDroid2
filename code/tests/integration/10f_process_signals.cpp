@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -425,6 +426,64 @@ void checkForkSharedFile() {
         }
     }
     CHECK_EQ(replacements, 1u);
+}
+
+void checkExecLinkerConfig() {
+    namespace fs = std::filesystem;
+    auto scratch = test::tracePath("10f-linker-XXXXXX");
+    const char* directory = ::mkdtemp(scratch.data());
+    CHECK(directory);
+    if (!directory) return;
+    const fs::path root(directory);
+    const fs::path fixture(DUCKEMU_CTOR_DIR);
+    fs::create_directories(root / "probe/bin");
+    fs::create_directories(root / "probe/lib64");
+    fs::copy_file(fixture / "entry", root / "probe/bin/entry");
+    fs::create_symlink("probe/bin/entry", root / "entry");
+    for (auto name : {"libctor_early.so", "libctor_late.so"})
+        fs::copy_file(fixture / name, root / "probe/lib64" / name);
+    fs::copy_file(fs::path(DUCKEMU_ROM_BOOTSTRAP) / "libdl.so", root / "probe/lib64/libdl.so");
+    // Only the canonical exec path matches. The initial app_process64 must
+    // keep its own search paths. Both DT_NEEDED and dlopen need this section.
+    const auto policy = root / "ld.config.txt";
+    std::ofstream(policy) << "dir.probe = /probe/bin\n[probe]\nnamespace.default.search.paths = /probe/lib64\n";
+    for (bool configured : {false, true}) {
+        RuntimeConfig config;
+        config.filesystem_roots = {root.string()};
+        if (configured) config.exec_linker_config = policy.string();
+        auto created = RuntimeInstance::create(config);
+        CHECK_RESULT(created);
+        if (!created.ok()) break;
+        auto& guest = *created.value();
+        auto lib = guest.loadLibrary(std::string(DUCKEMU_SO_DIR) + "/libvfsraw.so");
+        CHECK_RESULT(lib);
+        if (!lib.ok()) break;
+        auto raw = guest.lookupSymbol(lib.value(), "vfs_syscall");
+        auto page = guest.mapMemory(kGuestPageSize, PermReadWrite, "exec-linker-argv");
+        CHECK_RESULT(raw);
+        CHECK_RESULT(page);
+        if (!raw.ok() || !page.ok()) break;
+        const auto base = page.value();
+        constexpr char path[] = "/entry";
+        constexpr char env[] = "CTOR=present";
+        const auto file = base + 6 * sizeof(uint64_t);
+        const uint64_t vectors[] = {file.value(), file.value(), file.value(), 0, file.value() + sizeof(path), 0};
+        CHECK_RESULT(guest.writeMemory(base, vectors, sizeof(vectors)));
+        CHECK_RESULT(guest.writeMemory(file, path, sizeof(path)));
+        CHECK_RESULT(guest.writeMemory(file + sizeof(path), env, sizeof(env)));
+        auto call = guest.callFunction(raw.value(), {svc::kSysExecve, file.value(), base.value(),
+            base.value() + 4 * sizeof(uint64_t)});
+        CHECK_RESULT(call);
+        if (!call.ok()) break;
+        if (configured) {
+            CHECK_EQ(call.value().exit_code.value_or(-1), 0);
+        } else {
+            CHECK(!call.value().exit_code);
+            CHECK_EQ(static_cast<int64_t>(call.value().return_value), -svc::kEnoent);
+            CHECK(guest.takesCalls());
+        }
+    }
+    fs::remove_all(root);
 }
 
 void checkFailedExecRetirement() {
@@ -1037,6 +1096,8 @@ void checkForkBlockingPipe() {
     } observed;
     RuntimeConfig config;
     config.trace_path = test::tracePath("10f_fork_blocking_pipe.log");
+    config.monitor = observer::RunMonitor::create(DUCKEMU_TRACE_DIR);
+    CHECK(config.monitor != nullptr);
     auto parent = RuntimeInstance::create(config);
     CHECK_RESULT(parent);
     if (!parent.ok()) { return; }
@@ -1065,7 +1126,15 @@ void checkForkBlockingPipe() {
         CHECK_RESULT(added);
         if (added.ok()) { hooks.push_back(added.value()); }
     };
-    add_hook(0, [&](observer::HookContext&) { observed.phase.store(1); });
+    // Sample the actual reader before the guest closes both descriptors.
+    uint64_t inode = 0;
+    add_hook(0, [&](observer::HookContext& context) {
+        if (auto* reader = parent.value()->vfs().find(context.x(0))) {
+            auto stat = reader->stat();
+            if (stat.ok()) { inode = stat.value().inode; }
+        }
+        observed.phase.store(1);
+    });
     add_hook(1, [&](observer::HookContext&) {
         observed.data_returned.store(true);
         observed.phase.store(0);
@@ -1152,6 +1221,53 @@ void checkForkBlockingPipe() {
             CHECK_EQ(reads[1], 0);
         }
     }
+    if (!config.monitor) { return; }
+    const auto path = test::tracePath(config.monitor->file());
+    std::ifstream input(path);
+    CHECK(input.is_open());
+    std::vector<std::string> rows;
+    std::string row;
+    while (std::getline(input, row)) { rows.push_back(row); }
+    CHECK_EQ(std::remove(path.c_str()), 0);
+    if (!trace.ok() || children.size() != 1) { return; }
+    const auto& child = children.front();
+    CHECK_EQ(child.trace_paths.size(), 1);
+    if (child.trace_paths.size() != 1) { return; }
+    auto child_trace = readTrace(child.trace_paths.front());
+    CHECK_RESULT(child_trace);
+    if (!child_trace.ok()) { return; }
+
+    // Match each image's original SVC sequence, independent of parent/child completion order.
+    CHECK(inode != 0 && inode != controls->inode && inode != acknowledgements->inode);
+    const auto once = [&](const std::string& identity, const std::string& fields, uint64_t value, uint64_t related) {
+        const auto suffix = identity + fields + "\t" + std::to_string(value) + "\t" + std::to_string(related);
+        return std::count_if(rows.begin(), rows.end(), [&](const auto& line) { return line.ends_with(suffix); }) == 1;
+    };
+    const auto leader = "\t1\t" + std::to_string(config.pid) + "\t" + std::to_string(config.tid) + "\t";
+    const auto writer = "\t2\t" + std::to_string(child.pid) + "\t" + std::to_string(child.pid) + "\t";
+    size_t created = 0, writes = 0;
+    for (const auto& event : trace.value()) {
+        if (event.name == "pipe2" && event.result == 0) {
+            ++created;
+            CHECK(once(leader, "pipe\tpipe2\tcomplete", inode, event.seq));
+        } else if (event.name == "read") {
+            CHECK(once(leader, "pipe\tread\tpending", inode, event.seq));
+            CHECK(once(leader, "pipe\tread\tcomplete", inode, event.seq));
+            CHECK(once(leader, "read_result\tread\tpipe", event.result, event.seq));
+        }
+    }
+    // pipe2 stored the two 32-bit fds in state[4]. Exclude the child's separate acknowledgement.
+    for (const auto& event : child_trace.value()) {
+        if (event.name != "write" || event.args[0] != (state[4] >> 32)) { continue; }
+        ++writes;
+        CHECK_EQ(event.result, 1);
+        CHECK(once(writer, "pipe\twrite\tcomplete", inode, event.seq));
+        CHECK(once(writer, "write_result\twrite\tpipe", event.result, event.seq));
+    }
+    CHECK_EQ(created, 1);
+    CHECK_EQ(writes, 1);
+    CHECK(once(leader, "process\twait4\treaped", 0, child.pid));
+    CHECK(once(leader, "wait_result\twait4\tblocking", child.pid, child.pid));
 }
 
 void checkNonblockingPipe(bool direct_pipe2) {
@@ -1816,6 +1932,7 @@ int main(int argc, char** argv) {
     checkChildExit(ChildExit::ParentKill);
     checkChildExit(ChildExit::EarlyKill);
     checkChildExit(ChildExit::ExecKill);
+    checkExecLinkerConfig();
     checkFailedExecRetirement();
     checkExit137(false);
     checkExit137(true);

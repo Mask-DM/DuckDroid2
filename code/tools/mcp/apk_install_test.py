@@ -553,12 +553,116 @@ def check_libraries(argv):
     return int(failed)
 
 
-def check_installed_art(command, expected_sdk, expected_heap_mib, expected_growth_mib):
-    """Optional Android 15 protocol check with the signed Probe APK and full ART roots."""
+def binder_context_queries(first, package):
+    """Use handle zero through the ROM's IServiceManager proxy in an installed bind session."""
+    binder, proxy, activity = (format(first + i, "x") for i in range(3))
+    owner = "com/android/internal/os/BinderInternal"
+    entry = f"{owner}\tgetContextObject\t()Landroid/os/IBinder;"
+    # The installed process owns handle zero. Local Binder objects retain their
+    # identity when the transaction is handled in the same process.
+    host = "org/duckdroid/art/HostAppProcess"
+    endpoint = f"ok\tobject:{binder}:{host}$ServiceManagerBinder"
+    pm, remote, info, signatures = (format(first + i, "x") for i in range(3, 7))
+    interface = "android/content/pm/IPackageManager"
+    query = f"{interface}$Stub$Proxy\tgetPackageInfo\t(Ljava/lang/String;"
+    result = ")Landroid/content/pm/PackageInfo;"
+    client = "android/os/IServiceManager"
+    check = f"instance-call\t{client}\tcheckService\t(Ljava/lang/String;)Landroid/os/IBinder;\t{proxy}\tstring:"
+    return [
+        ("method\t" + entry, "ok"),
+        ("method-kind\t" + entry, "ok\tstatic"),
+        ("instance-method\t" + entry, "unsupported"),
+        (f"method\t{owner}\tgetContextObject\t()Ljava/lang/Object;", "missing"),
+        (f"method\t{owner}\tjoinThreadPool\t()V", "unsupported"),
+        ("call\t" + entry, endpoint),
+        ("call\t" + entry, endpoint),
+        (f"call\tandroid/os/ServiceManagerNative\tasInterface\t(Landroid/os/IBinder;)L{client};\tobject:{binder}",
+         f"ok\tobject:{proxy}:android/os/ServiceManagerProxy"),
+        (f"instance-call\t{client}\tasBinder\t()Landroid/os/IBinder;\t{proxy}", endpoint),
+        (check + "activity".encode("utf-16-be").hex(), f"ok\tobject:{activity}:android/os/Binder"),
+        (check + "duck.absent".encode("utf-16-be").hex(), "ok\tnull"),
+        (check + "package".encode("utf-16-be").hex(), f"ok\tobject:{pm}:{host}$PackageManagerBinder"),
+        (f"call\t{interface}$Stub\tasInterface\t(Landroid/os/IBinder;)L{interface};\tobject:{pm}",
+         f"ok\tobject:{remote}:{interface}$Stub$Proxy"),
+        (f"instance-method\t{query}II{result}", "missing"),
+        (f"instance-method\t{query}JI{result}", "ok"),
+        (f"instance-call\t{query}JI{result}\t{remote}\tstring:{package.encode('utf-16-be').hex()}\t40\t0",
+         f"ok\tobject:{info}:android/content/pm/PackageInfo"),
+        (f"read-instance-field\tandroid/content/pm/PackageInfo\tsignatures\t[Landroid/content/pm/Signature;\t{info}",
+         f"ok\trefs:{signatures}:[Landroid/content/pm/Signature;:1"),
+    ]
+
+
+def signing_queries(config, certificate):
+    """Compare the single current signer with independently verified DER through the ROM client."""
+    queries = []
+
+    def expect(line, result=None):
+        queries.append((line, "ok" if result is None else "ok\t" + result))
+
+    def text(name):
+        return "string:" + name.encode("utf-16-be").hex()
+
+    package = text(config["package"])
+    uid = format(config["uid"], "x")
+    manager = "instance-call\tandroid/content/pm/PackageManager\t"
+    signer = "android/content/pm/Signature"
+    expect("context", "null")
+    expect("package-context", "object:1:android/app/ContextImpl")
+    expect("instance-call\tandroid/content/Context\tgetPackageManager\t()Landroid/content/pm/PackageManager;\t1",
+           "object:2:android/app/ApplicationPackageManager")
+    expect(manager + "getPackageInfo\t(Ljava/lang/String;I)Landroid/content/pm/PackageInfo;\t2\t"
+           + package + "\t8000000", "object:3:android/content/pm/PackageInfo")
+    expect("read-instance-field\tandroid/content/pm/PackageInfo\tsigningInfo\tLandroid/content/pm/SigningInfo;\t3",
+           "object:4:android/content/pm/SigningInfo")
+    expect(f"instance-call\tandroid/content/pm/SigningInfo\tgetApkContentsSigners\t()[L{signer};\t4",
+           f"refs:5:[L{signer};:1")
+    expect("refs-read\t5\t0", f"object:6:{signer}")
+    expect(f"instance-call\t{signer}\ttoByteArray\t()[B\t6", f"array:7:B:{len(certificate):x}")
+    for offset in range(0, len(certificate), 2048):
+        chunk = certificate[offset:offset + 2048]
+        expect(f"array-read\t7\t{offset:x}\t{len(chunk):x}", chunk.hex())
+    digest = hashlib.sha256(certificate).digest()
+    expect("array-new\tB\t20", "array:8:B:20")
+    expect("array-write\t8\t0\t" + digest.hex())
+
+    targets = [("Ljava/lang/String;", package, text(config["package"] + ".unknown")),
+               ("I", uid, format(config["uid"] + 1, "x"))]
+    for kind, known, missing in targets:
+        compare = manager + f"checkSignatures\t({kind}{kind})I\t2\t"
+        expect(compare + known + "\t" + known, "0")
+        for a, b in [(known, missing), (missing, known), (missing, missing)]:
+            expect(compare + a + "\t" + b, "fffffffffffffffc")
+        has = manager + f"hasSigningCertificate\t({kind}[BI)Z\t2\t"
+        for handle, form in [("7", "0"), ("8", "1")]:
+            arg = f"\tobject:{handle}\t{form}"
+            expect(has + known + arg, "1")
+            expect(has + missing + arg, "0")
+        expect(has + known + "\tobject:7\t2", "0")
+    # AOSP 15 looks up the appId in the caller's user for these two UID APIs.
+    same_app = format(config["uid"] + 100000, "x")
+    expect(manager + f"checkSignatures\t(II)I\t2\t{uid}\t{same_app}", "0")
+    expect(manager + f"hasSigningCertificate\t(I[BI)Z\t2\t{same_app}\tobject:8\t1", "1")
+    # Mutate only the two caller-owned copies, never the APK or the service's signers.
+    for handle, form, value in [("7", "0", certificate), ("8", "1", digest)]:
+        expect(f"array-write\t{handle}\t0\t{value[0] ^ 1:02x}")
+        for kind, known, _ in targets:
+            expect(manager + f"hasSigningCertificate\t({kind}[BI)Z\t2\t{known}\tobject:{handle}\t{form}", "0")
+    return queries
+
+
+def check_installed_art(command, expected_sdk, expected_heap_mib, expected_growth_mib, certificate=None):
+    """Android 15 protocol checks for the Probe or an installed single-signer APK."""
     record = Path(command[command.index("--apk-install") + 1])
     config = json.loads(record.read_text())
     if type(config.get("uid")) is not int or config["uid"] not in APPLICATION_UIDS:
         sys.exit(f"{record}: expected an application UID, regenerate the install record with apk_install.py")
+    if certificate is not None:
+        queries = signing_queries(config, certificate)
+        queries.extend(binder_context_queries(9, config["package"]))
+        verify_art_replies(command, queries, expected_sdk, expected_heap_mib, expected_growth_mib, timeout=300)
+        print(f"installed signer: {len(certificate)} bytes, sha256={hashlib.sha256(certificate).hexdigest()}")
+        return
     queries = []
 
     def text(value):
@@ -581,6 +685,8 @@ def check_installed_art(command, expected_sdk, expected_heap_mib, expected_growt
         request(f"read-instance-field\t{info}\tuid\tI\t{handle}", uid)
         request("call\tandroid/os/Process\tmyUid\t()I", uid)
         request(f"read-instance-field\t{info}\ttargetSdkVersion\tI\t{handle}", format(expected_sdk, "x"))
+        # The signed Probe omits android:name, even when LoadedApk creates an Application.
+        request(f"read-instance-field\t{info}\tclassName\tLjava/lang/String;\t{handle}", "null")
         for field, key in (("packageName", "package"), ("sourceDir", "source_dir"),
                            ("publicSourceDir", "public_source_dir"), ("dataDir", "data_dir"),
                            ("deviceProtectedDataDir", "device_protected_data_dir"),
@@ -660,6 +766,14 @@ def check_installed_art(command, expected_sdk, expected_heap_mib, expected_growt
             (f"instance-field\t{data}\tconfig\tLandroid/content/res/Configuration;", "missing"),
             ("instance-field\tjava/lang/Integer\tvalue\tI", "missing"),
         ])
+        request(f"method-kind\t{probe}\tevaluate\t(I)I", "static")
+        request(f"method-kind\t{probe}\ttoString\t()Ljava/lang/String;", "instance")
+        request(f"object-sources\t{probe}", f"<init>(IL{probe};)V\t<init>([B)V")
+        queries.extend([
+            (f"method-kind\t{probe}$Declarations\tchoose\t(I)I", "unsupported"),
+            (f"method-kind\t{probe}\tevaluate\t()I", "missing"),
+            ("object-sources\tjava/lang/String", "ok"),
+        ])
         request(f"call\t{probe}\tevaluate\t(I)I\t15", "46")
         request(f"call\t{thread}\tcurrentApplication\t()Landroid/app/Application;", "null")
         request("context", "null")
@@ -667,6 +781,14 @@ def check_installed_art(command, expected_sdk, expected_heap_mib, expected_growt
             request(f"call\t{probe}\tmaxHeapBytes\t()J", format(expected_heap_mib << 20, "x"))
         package_context("6", "null", "3", loader)
         process_bindings("1", 8)
+        # String.toString returns the same String. Retention must preserve this
+        # identity, while a sibling class inheriting Object.toString must reject it.
+        request(f"retain-call\t{probe}\ttext\t(I)Ljava/lang/String;\t2", "object:b:java/lang/String")
+        request("instance-retain-call\tjava/lang/String\ttoString\t()Ljava/lang/String;\tb",
+                "object:b:java/lang/String")
+        queries.append((f"instance-call\t{probe}$Declarations\ttoString\t()Ljava/lang/String;\tb",
+                        "unsupported"))
+        queries.extend(binder_context_queries(12, config["package"]))
         verify_art_replies(command, queries, expected_sdk, expected_heap_mib, expected_growth_mib)
         return
 
@@ -812,9 +934,9 @@ def check_installed_art(command, expected_sdk, expected_heap_mib, expected_growt
     verify_art_replies(command, queries, expected_sdk, expected_heap_mib, expected_growth_mib)
 
 
-def verify_art_replies(command, queries, expected_sdk, expected_heap_mib, expected_growth_mib):
+def verify_art_replies(command, queries, expected_sdk, expected_heap_mib, expected_growth_mib, *, timeout=120):
     result = subprocess.run(command, input="".join(q + "\n" for q, _ in queries) + "quit\n",
-                            capture_output=True, text=True, timeout=120)
+                            capture_output=True, text=True, timeout=timeout)
     assert result.returncode == 0, result.stderr
     replies = result.stdout.splitlines()
     if "--art-startup-timing" in command:
@@ -1250,6 +1372,33 @@ def expect_strict_report(worker, libc, output):
                                  dex_files="1", dex_classes="0", boot_api_classes="0"), row
 
 
+def expect_field_flow(worker, secondary, invalid):
+    child = "org/duckdroid/fixture/DexChild"
+
+    def inspect(source, name, desc, problem=None):
+        result = subprocess.run([worker, "--dex-field-flow", source, child, name, desc],
+                                capture_output=True, text=True, timeout=10)
+        if problem:
+            assert result.returncode == 1 and problem in result.stderr and not result.stdout, result
+            return
+        assert result.returncode == 0, result
+        return json.loads(result.stdout)
+
+    for source, index in ((MULTIDEX, 2), (secondary, 1)):
+        sequence = inspect(source, "getSequence", "()J")
+        assert sequence["dex_index"] == index and sequence["type"] == "J", sequence
+        assert sequence["field"] == "sequence" and sequence["writes"] == [
+            dict(name="setSequence", signature="(J)V", pc=0, source="arg[0]", rejected="")], sequence
+        length = inspect(source, "getLength", "()I")
+        assert length["field"] == "length" and length["writes"] == [
+            dict(name="updateLength", signature="(Ljava/lang/String;)V", pc=4,
+                 source="Ljava/lang/String;->length()I", rejected="")], length
+        foreign = inspect(source, "getForeign", "()I")
+        assert foreign["writes"][0]["rejected"] == "write is not directly on this", foreign
+        inspect(source, "getSequence", "()I", "expected a public no-argument getter")
+    inspect(invalid, "getLength", "()I", "Bad checksum")
+
+
 def expect_dex_loader(worker, libc, work, library):
     installed = [worker, "--init-so", "--strict-jni", "--apk-install", str(work / "strict/install.json"),
                  "--library", "libinstallprobe.so", "--rom-libc", libc]
@@ -1278,6 +1427,7 @@ def expect_dex_loader(worker, libc, work, library):
     invalid = work / "invalid.dex"
     data = secondary.read_bytes()
     invalid.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+    expect_field_flow(worker, secondary, invalid)
     no_classes = work / "assets.zip"
     with zipfile.ZipFile(no_classes, "w") as archive:
         archive.writestr("assets/classes.dex", data)
@@ -1915,6 +2065,28 @@ def expect_asset_target(work, elf, aapt):
         assert listed["libraries"] == libraries and listed["library_count"] == len(libraries)
         assert stage_target(None, apps, aapt, member, installation_id=info["id"]) == dict(info, reused=True)
         assert stage_target(apk, apps, aapt, member) == dict(info, reused=True)
+        relative = ".libs/libprivate.so"
+        copied = stage_target(None, apps, aapt, member, installation_id=info["id"], asset_copy=relative)
+        private = f"/data/data/{info['package']}/{relative}"
+        assert copied["target"] == dict(info["target"], private_copy=private)
+        file = directory / "state" / private.lstrip("/")
+        assert file.read_bytes() == payload
+        assert stage_target(apk, apps, aapt, member, asset_copy=relative) == copied
+        for invalid in ("../libx.so", "/libx.so", "nested/dir/libx.so", "dir/x.so"):
+            try:
+                stage_target(apk, apps, aapt, member, asset_copy=invalid)
+            except ValueError as error:
+                assert "asset_copy" in str(error), error
+            else:
+                raise AssertionError(invalid)
+        file.write_bytes(b"reserved")
+        try:
+            stage_target(apk, apps, aapt, member, asset_copy=relative)
+        except ValueError as error:
+            assert "private copy differs" in str(error), error
+        else:
+            raise AssertionError("conflicting asset accepted")
+        assert file.read_bytes() == b"reserved"
         if native:
             other = stage_target(apk, apps, aapt, companion.name)
             assert other["target"]["apk_member"] == "lib/arm64-v8a/" + companion.name
@@ -2048,6 +2220,8 @@ if __name__ == "__main__":
         sys.exit(check_libraries(sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] == "--check-art":
         parser = argparse.ArgumentParser(prog=f"{sys.argv[0]} --check-art")
+        parser.add_argument("--signing-cert", type=Path, metavar="DER",
+                            help="check single-signer package APIs in bind mode using a verified DER certificate")
         parser.add_argument("--expect-target-sdk", type=int, default=35)
         parser.add_argument("--expect-max-heap-mib", type=int)
         parser.add_argument("--expect-growth-limit-mib", type=int)
@@ -2063,8 +2237,19 @@ if __name__ == "__main__":
             parser.error("expected a positive growth limit at most --expect-max-heap-mib")
         if any(flag not in options.command[:-1] for flag in ("--apk-install", "--installed-art")):
             parser.error("expected WORKER --installed-art BCP --apk-install RECORD ...")
+        certificate = None
+        if options.signing_cert is not None:
+            if "--art-bind-only" not in options.command:
+                parser.error("--signing-cert requires --art-bind-only")
+            try:
+                with options.signing_cert.open("rb") as stream:
+                    certificate = stream.read((1 << 20) + 1)
+            except OSError as error:
+                parser.error(str(error))
+            if not 0 < len(certificate) <= 1 << 20:
+                parser.error("expected a certificate between 1 and 1048576 bytes")
         check_installed_art(options.command, options.expect_target_sdk,
-                            options.expect_max_heap_mib, options.expect_growth_limit_mib)
+                            options.expect_max_heap_mib, options.expect_growth_limit_mib, certificate)
     elif sys.argv[1] == "--metadata-exchange":
         metadata_exchange(sys.argv[2])
     else:

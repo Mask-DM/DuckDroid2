@@ -35,6 +35,7 @@ import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.TreeSet;
 import java.util.regex.Pattern;
 
 public final class ArtWorker {
@@ -172,6 +173,29 @@ public final class ArtWorker {
             }
         }
         return new Session(primary, application, null, discover, packageContext, java.util.Collections.emptyMap());
+    }
+
+    static Session installedSession(android.content.Context context, android.app.Application app,
+            Object factory, String stage, String declaredApp, String declaredFactory) {
+        String state = stage + "\t" + (declaredApp == null ? "" : declaredApp)
+                + "\t" + (declaredFactory == null ? "" : declaredFactory);
+        if (state.indexOf('\r') >= 0 || state.indexOf('\n') >= 0 || state.split("\t", -1).length != 3
+                || state.getBytes(StandardCharsets.UTF_8).length + 3 > MAX_LINE_BYTES) {
+            throw new IllegalArgumentException("Invalid installed component names");
+        }
+        return new Session(context.getClassLoader(), app, null, false, context,
+                java.util.Collections.emptyMap(), factory, state);
+    }
+
+    // An installed debug peer may outlive many client connections. Keep IDs disjoint
+    // even after reconnecting and obtaining the same object in a new session.
+    static void serveApplication(android.app.Application app, int generation,
+            InputStream input, OutputStream output) throws IOException {
+        if (generation <= 0) throw new IllegalArgumentException("Invalid ART session generation");
+        Session session = applicationSession(app, app.getBaseContext(), false);
+        session.nextObjectId = ((long) generation << 32) | 1L;
+        session.lastObjectId = ((long) generation << 32) | 0xffffffffL;
+        serve(session, input, output, false);
     }
 
     private static final ThreadLocal<Channel> ACTIVE_BRIDGE = new ThreadLocal<>();
@@ -546,12 +570,15 @@ public final class ArtWorker {
         private final Object context;
         // Package binding creates this ContextImpl before the Application exists.
         private final android.content.Context packageContext;
+        private final Object componentFactory;
+        private final String applicationState;
         // Only the host can supply these field handles and their exact receivers.
         private final Map<Field, Object> bindingFields;
         private final Map<Object, Long> ids = new IdentityHashMap<>();
         private final Map<Long, Object> objects = new HashMap<>();
         // Never let a stale wire handle alias a later allocation.
         private long nextObjectId = 1;
+        private long lastObjectId = -1L;
         // Include the defining loader in the key and bound metadata independently of object IDs.
         private final Map<String, Method> methods = new LinkedHashMap<String, Method>(16, 0.75f, true) {
             @Override
@@ -566,6 +593,14 @@ public final class ArtWorker {
 
         Session(ClassLoader loader, Object context, ClassLoader sibling, boolean discover,
                 android.content.Context packageContext, Map<Field, Object> bindingFields) {
+            this(loader, context, sibling, discover, packageContext, bindingFields, null, null);
+        }
+
+        private Session(ClassLoader loader, Object context, ClassLoader sibling, boolean discover,
+                android.content.Context packageContext, Map<Field, Object> bindingFields,
+                Object componentFactory, String applicationState) {
+            this.componentFactory = componentFactory;
+            this.applicationState = applicationState;
             this.loaders = new Loaders(loader, sibling, discover);
             this.context = context;
             this.packageContext = packageContext;
@@ -606,8 +641,51 @@ public final class ArtWorker {
                     || type.getClassLoader() == Object.class.getClassLoader();
         }
 
+        // Keep actual inputs in this loader. JNI still executes the original methods.
+        private final Map<Object, String> libraryInputs = new IdentityHashMap<>();
+
+        private String bindLibraryInputs(String[] fields) throws ReflectiveOperationException {
+            if (packageContext == null || context != null || !libraryInputs.isEmpty()) return "unsupported";
+            Class<?> owner = loaders.owner(fields[1]);
+            if (owner == null || !inputClass(owner)) return "missing";
+            File file = new File(fields[5]);
+            if ((!fields[3].equals("-") || !fields[4].equals("-"))
+                    && (!file.isAbsolute() || !file.isFile() || file.getParent() == null)) {
+                return "error\tlibrary file unavailable";
+            }
+            Object[] values = {packageContext, file.getPath(), file.getParent()};
+            String[] sources = {"context", "path", "directory"};
+            Map<Field, Integer> targets = new LinkedHashMap<>();
+            for (int i = 0; i < values.length; i++) {
+                if (fields[2 + i].equals("-")) continue;
+                Field field = owner.getDeclaredField(fields[2 + i]);
+                int flags = field.getModifiers();
+                if (!Modifier.isStatic(flags) || Modifier.isFinal(flags) || field.isSynthetic()
+                        || field.getType() != (i == 0 ? android.content.Context.class : String.class)
+                        || targets.put(field, i) != null) {
+                    return "error\tinvalid library input field: " + sources[i];
+                }
+            }
+            if (targets.isEmpty()) return "unsupported";
+            // Class initialization may have supplied a value. Validate all destinations first.
+            for (Map.Entry<Field, Integer> entry : targets.entrySet()) {
+                Field field = entry.getKey();
+                field.setAccessible(true);
+                if (field.get(null) != null) return "error\tlibrary input already initialized: " + sources[entry.getValue()];
+            }
+            for (Map.Entry<Field, Integer> entry : targets.entrySet()) {
+                int i = entry.getValue();
+                Field field = entry.getKey();
+                field.set(null, values[i]);
+                if (field.get(null) != values[i]) return "error\tlibrary input readback failed: " + sources[i];
+                libraryInputs.put(values[i], sources[i]);
+            }
+            return "ok";
+        }
+
         String dispatch(String[] fields) throws ReflectiveOperationException {
             String operation = fields[0];
+            if (operation.equals("library-inputs") && fields.length == 6) return bindLibraryInputs(fields);
             if (operation.equals("loader-info") && fields.length == 2) return loaders.info(fields[1]);
             if (operation.equals("release")) {
                 if (fields.length < 2 || fields.length > 257) {
@@ -626,16 +704,28 @@ public final class ArtWorker {
                 }
                 return "ok";
             }
-            if (operation.equals("class") && fields.length == 2) {
+            if ((operation.equals("class") || operation.equals("input-class")) && fields.length == 2) {
                 Class<?> type = loaders.owner(fields[1]);
                 if (!availableClass(type)) {
                     return "missing";
                 }
+                if (operation.equals("input-class")) {
+                    return inputClass(type) ? "ok" : "not-input";
+                }
                 Class<?> parent = type.getSuperclass();
                 return "ok\t" + (parent == null ? "" : parent.getName().replace('.', '/'));
             }
+            if (operation.equals("object-sources") && fields.length == 2) {
+                return objectSources(loaders.owner(fields[1]));
+            }
             if (operation.equals("context") && fields.length == 1) {
                 return valueResponse(Object.class, context);
+            }
+            if (operation.equals("application-state") && fields.length == 1 && applicationState != null) {
+                return "ok\t" + applicationState;
+            }
+            if (operation.equals("component-factory") && fields.length == 1 && componentFactory != null) {
+                return valueResponse(Object.class, componentFactory);
             }
             if (operation.equals("package-context") && fields.length == 1) {
                 return valueResponse(Object.class, packageContext);
@@ -696,8 +786,10 @@ public final class ArtWorker {
             if (operation.equals("construct") && fields.length >= 3) {
                 return construct(fields);
             }
-            if (operation.equals("method") || operation.equals("call")
-                    || operation.equals("instance-method") || operation.equals("instance-call")) {
+            if (operation.equals("method") || operation.equals("method-kind")
+                    || operation.equals("call") || operation.equals("retain-call")
+                    || operation.equals("instance-method") || operation.equals("instance-call")
+                    || operation.equals("instance-retain-call")) {
                 return method(fields, operation.startsWith("instance-"), operation.endsWith("call"));
             }
             throw new IllegalArgumentException("Invalid operation or field count");
@@ -748,6 +840,55 @@ public final class ArtWorker {
         private static boolean matchesField(Field field, String[] fields, boolean instance) {
             return field.getName().equals(fields[2]) && Modifier.isStatic(field.getModifiers()) != instance
                     && typeDescriptor(field.getType()).equals(fields[3]);
+        }
+
+        // Describe declarations only. Reading INSTANCE here would run the class initializer.
+        private String objectSources(Class<?> type) {
+            if (type == null) return "missing";
+            // A public zero-argument constructor cannot recreate either framework-owned
+            // instance. Walk superclasses by name so core-only workers need no framework.
+            for (Class<?> parent = type; parent != null; parent = parent.getSuperclass()) {
+                if (parent.getName().equals("android.app.Application")) {
+                    return applicationState != null && type.isInstance(context) ? "ok\t@application" : "ok\t@unavailable";
+                }
+                if (parent.getName().equals("android.app.AppComponentFactory")) {
+                    return type.isInstance(componentFactory) ? "ok\t@factory" : "ok\t@unavailable";
+                }
+            }
+            int flags = type.getModifiers();
+            if (!inputClass(type) || !Modifier.isPublic(flags)) return "ok";
+            TreeSet<String> sources = new TreeSet<>();
+            if (!Modifier.isAbstract(flags) && !type.isInterface()) {
+                for (Constructor<?> ctor : type.getConstructors()) {
+                    if (!ctor.isSynthetic()) sources.add("<init>" + methodDescriptor(ctor));
+                }
+            }
+            for (Field field : type.getDeclaredFields()) {
+                int mods = field.getModifiers();
+                if (field.getName().equals("INSTANCE") && Modifier.isPublic(mods)
+                        && Modifier.isStatic(mods) && Modifier.isFinal(mods) && field.getType() == type) {
+                    sources.add("INSTANCE");
+                }
+            }
+            for (Method factory : type.getDeclaredMethods()) {
+                String name = factory.getName();
+                int mods = factory.getModifiers();
+                if ((name.equals("getInstance") || name.equals("newInstance") || name.equals("create"))
+                        && Modifier.isPublic(mods) && Modifier.isStatic(mods) && !Modifier.isNative(mods)
+                        && !factory.isSynthetic() && !factory.isBridge() && factory.getReturnType() == type) {
+                    sources.add(name + methodDescriptor(factory));
+                }
+            }
+            StringBuilder result = new StringBuilder("ok");
+            for (String source : sources) {
+                if (source.indexOf('\t') >= 0 || source.indexOf('\r') >= 0 || source.indexOf('\n') >= 0) {
+                    return "unsupported";
+                }
+                result.append('\t').append(source);
+                if (result.length() > MAX_LINE_BYTES) return "unsupported";
+            }
+            String reply = result.toString();
+            return reply.getBytes(StandardCharsets.UTF_8).length <= MAX_LINE_BYTES ? reply : "unsupported";
         }
 
         private Constructor<?> findConstructor(Class<?> type, String signature) {
@@ -805,6 +946,18 @@ public final class ArtWorker {
             }
         }
 
+        // Only installed bind sessions have the local context manager and no Application.
+        // Call the boot class's registered ROM implementation, never an APK native declaration.
+        private boolean binderContextEntry(Method method) {
+            Class<?> owner = method.getDeclaringClass();
+            return packageContext != null && context == null
+                    && owner.getClassLoader() == Object.class.getClassLoader()
+                    && owner.getName().equals("com.android.internal.os.BinderInternal")
+                    && method.getName().equals("getContextObject")
+                    && Modifier.isStatic(method.getModifiers())
+                    && methodDescriptor(method).equals("()Landroid/os/IBinder;");
+        }
+
         private String method(String[] fields, boolean instance, boolean invoke)
                 throws ReflectiveOperationException {
             if (fields.length < 4 || (!invoke && fields.length != 4)) {
@@ -846,10 +999,13 @@ public final class ArtWorker {
                 }
             }
             int modifiers = method.getModifiers();
-            if (Modifier.isStatic(modifiers) == instance ||
-                    (Modifier.isNative(modifiers) && !reflectionEntry(method))) {
+            if (Modifier.isNative(modifiers) && !reflectionEntry(method) && !binderContextEntry(method)) {
                 return "unsupported";
             }
+            if (fields[0].equals("method-kind")) {
+                return Modifier.isStatic(modifiers) ? "ok\tstatic" : "ok\tinstance";
+            }
+            if (Modifier.isStatic(modifiers) == instance) return "unsupported";
             if (!invoke) {
                 return "ok";
             }
@@ -861,6 +1017,9 @@ public final class ArtWorker {
             if (instance) {
                 receiver = type == Class.class && fields[4].startsWith(CLASS_PREFIX)
                         ? argument(type, fields[4]) : objectById(fields[4]);
+                // Method.invoke only checks the declaring class, which may be Object.
+                // Enforce the requested owner even for inherited public methods.
+                if (!type.isInstance(receiver)) return "unsupported";
             }
             if (declaredOnly) {
                 // Virtual dispatch on a subclass could reach an unchecked native
@@ -915,8 +1074,17 @@ public final class ArtWorker {
             } catch (ExceptionInInitializerError | AssertionError error) {
                 return objectResponse("thrown\t", error);
             }
-            return target instanceof Method ? valueResponse(((Method) target).getReturnType(), result)
-                    : objectResponse("ok\t", result);
+            if (!(target instanceof Method)) return objectResponse("ok\t", result);
+            if (result != null && !libraryInputs.isEmpty() && libraryInputs.containsKey(result)) {
+                System.err.println("DUCK_ART_LIBRARY_INPUT_RETURN " + libraryInputs.get(result));
+            }
+            Class<?> output = ((Method) target).getReturnType();
+            // Intermediate references stay in this heap, including Strings. Serializing
+            // them back as arguments would lose object identity and impose a wire limit.
+            if (fields[0].endsWith("retain-call") && result != null && !output.isPrimitive()) {
+                return objectResponse("ok\t", result);
+            }
+            return valueResponse(output, result);
         }
 
         private Object argument(Class<?> type, String encoded) {
@@ -990,11 +1158,12 @@ public final class ArtWorker {
                 int limit = actual.getComponentType().isPrimitive()
                         ? MAX_ARRAY_BYTES / PrimitiveArray.of(value).width : MAX_REFERENCE_ELEMENTS;
                 if (Array.getLength(value) > limit || !representable(actual)) return "unsupported";
-            } else if (!availableClass(actual)) {
+            } else if (value != componentFactory && !availableClass(actual)) {
                 return "unsupported";
             }
             if (id == null) {
-                id = nextObjectId++;
+                id = nextObjectId;
+                nextObjectId = id == lastObjectId ? 0 : id + 1;
                 ids.put(value, id);
                 objects.put(id, value);
             }

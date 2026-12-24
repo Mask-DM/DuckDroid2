@@ -162,8 +162,12 @@ class ThreadScheduler final : public ThreadSystem
 	// resumed safely).
 	Result<CallResult> callFunction(GuestVA entry, const std::array<uint64_t, 8> &args,
 		GuestVA stack_pointer = {}, std::shared_ptr<UnicornEngine::SavedContext> resume_context = nullptr);
+	// On a normal return, commit under the guest CPU lock. A next entry
+	// reuses the same argument frame and the remaining block budget.
+	using Continuation = std::function<Result<std::optional<GuestVA>>(uint64_t)>;
 	Result<CallResult> callFrame(GuestVA entry, const Arm64Call &frame,
-		GuestVA stack_pointer = {}, std::shared_ptr<UnicornEngine::SavedContext> resume_context = nullptr);
+		GuestVA stack_pointer = {}, std::shared_ptr<UnicornEngine::SavedContext> resume_context = nullptr,
+		Continuation continuation = {});
 	// The caller holds the instance execution lock; only an owned engine is saved.
 	Result<std::unique_ptr<UnicornEngine::SavedContext> > saveThreadContext(RuntimeThread &thread);
 
@@ -265,7 +269,9 @@ class ThreadScheduler final : public ThreadSystem
 	bool deliverFaultSignal(RuntimeThread &thread, const ExecutionFault &fault);
 	Result<void> returnFromFaultSignal(RuntimeThread &thread);
 	bool applyPendingCompletion(RuntimeThread &thread, bool resume_guest = true);
-	void handleRunOutcome(RuntimeThread &thread, const Result<RunOutcome> &outcome);
+	Initialization::Time callDeadline(Initialization::Time now) const;
+	// True only for a continuation of this same host request.
+	bool handleRunOutcome(RuntimeThread &thread, const Result<RunOutcome> &outcome);
 	// Called under the execution lock, without a thread or metadata lock held.
 	void failExecution(RuntimeThread &thread, Error error, const RunOutcome *outcome = nullptr);
 	void finalizeThread(RuntimeThread &thread);
@@ -317,6 +323,10 @@ class ThreadScheduler final : public ThreadSystem
 	mutable std::mutex execution_error_mutex_;
 	std::optional<Error> execution_error_;
 	std::optional<ExecutionFault> execution_fault_;
+	// Protected by main_->mutex. The caller waits through completion of
+	// the last callback, including when the watchdog stops the instance.
+	Continuation continuation_;
+	Initialization::Time call_deadline_{};
 	CallResult group_result_;
 	debug::DebugServer *debug_ = nullptr;
 	process::ProcessManager *process_manager_ = nullptr;

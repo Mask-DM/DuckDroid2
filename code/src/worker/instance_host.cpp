@@ -104,6 +104,18 @@ Result<std::unique_ptr<runtime::RuntimeInstance>> CreateRuntime(
 	std::string_view executable = {}, std::optional<uint64_t> timeout_us = std::nullopt,
 	std::shared_ptr<runtime::Initialization> init = {})
 {
+	if (config.verified_archive_path)
+	{
+		if (config.verified_archive_path->empty() || config.verified_archive_path->find('\0') != std::string::npos)
+			return Error{ ErrorCode::InvalidArgument, "invalid verified archive metadata path" };
+		if (!config.dex_context || !config.bind_snapshot_path || config.dex_loader_path.empty() ||
+			config.apk_install_context)
+			return Error{ ErrorCode::InvalidArgument,
+				"verified archive requires a standalone DEX context and bind snapshot" };
+	}
+	if (config.bind_snapshot_path && (!init || !executable.empty() || process_name.empty() ||
+		config.installed_art || !config.art_worker_argv.empty()))
+		return Error{ ErrorCode::InvalidArgument, "bind snapshot requires standalone library initialization without ART" };
 	runtime::RuntimeConfig runtime_config;
 	runtime_config.initialization = std::move(init);
 	runtime_config.library_search_paths = config.app.library_search_paths;
@@ -126,6 +138,10 @@ Result<std::unique_ptr<runtime::RuntimeInstance>> CreateRuntime(
 	}
 	runtime_config.apk_install_context = config.apk_install_context;
 	runtime_config.dex_loader_path = config.dex_loader_path;
+	runtime_config.bind_snapshot_path = config.bind_snapshot_path;
+	runtime_config.dex_strings = config.dex_strings;
+	runtime_config.dex_context = config.dex_context;
+	runtime_config.verified_archive_path = config.verified_archive_path;
 	if (!process_name.empty())
 	{
 		runtime_config.device.process_name = process_name;
@@ -215,6 +231,10 @@ int run_library_init(const InstanceHostConfig &config, bool strict_jni)
 			report.phase.c_str(), key, value, report.elapsed_us, report.remaining_us);
 	};
 	progress("runtime", "app", config.app.app.c_str());
+	if (config.bind_snapshot_path)
+		std::fprintf(stderr, "init-so: bind_snapshot=%s\n", config.bind_snapshot_path->c_str());
+	if (config.verified_archive_path)
+		std::fprintf(stderr, "init-so: verified_archive=%s\n", config.verified_archive_path->c_str());
 	// Single-library initialization owns the deadline. A constructor or
 	// JNI_OnLoad may need more than the normal invocation timeout.
 	auto created = CreateRuntime(config, config.app.app, {}, config.init_timeout_us, init);
@@ -229,6 +249,14 @@ int run_library_init(const InstanceHostConfig &config, bool strict_jni)
 			std::fprintf(stderr, "init-so: phase=cleanup after=%s elapsed_us=%" PRIu64 " remaining_us=%" PRIu64 "\n",
 				report.phase.c_str(), report.elapsed_us, report.remaining_us);
 			if (auto fault = created.value()->executionFault()) reportFault("init-so", "runtime", *fault);
+			if (!config.dex_loader_path.empty() && !config.apk_install_context)
+			{
+				const auto usage = created.value()->javaUsage();
+				if (usage.framework_dex_files)
+					std::fprintf(stderr, "init-so: framework_dex_files=%" PRIu64 " framework_classes=%" PRIu64
+						" dex_classes=%" PRIu64 " jni_registered=%" PRIu64 "\n",
+						usage.framework_dex_files, usage.framework_classes, usage.dex_classes, usage.registered_natives);
+			}
 			created.value().reset();
 		}
 		if (art_diagnostics && failed)

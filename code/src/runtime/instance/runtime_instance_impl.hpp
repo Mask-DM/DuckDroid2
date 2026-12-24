@@ -54,7 +54,7 @@ struct RuntimeInstance::Impl : loader::DlService
 	std::mutex jni_entry;
 	std::unique_ptr<jni::JniState> jni;
 	uint64_t apk_context_object = 0;
-	bool external_java_world = false;
+	bool custom_java_world = false;
 	std::unique_ptr<loader::BionicGlobals> bionic_globals;
 	std::unique_ptr<loader::ModuleLoader> modules;
 	std::unique_ptr<RandomSource> random;

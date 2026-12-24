@@ -75,6 +75,9 @@ struct MethodSignature
 	std::vector<ValueKind> args;
 };
 
+// Internal class name without the enclosing L and semicolon.
+bool validInternalClassName(std::string_view name);
+
 // Parses "(...)<ret>". Returns false on a malformed descriptor.
 bool parseMethodSignature(std::string_view signature, MethodSignature *out);
 

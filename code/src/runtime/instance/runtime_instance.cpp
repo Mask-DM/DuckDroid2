@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <stdexcept>
 #include <utility>
@@ -32,6 +33,7 @@
 #include "runtime/threads/scheduler.hpp"
 #include "runtime/threads/tls/tls_manager.hpp"
 #include "runtime/vfs/backends/host_paths.hpp"
+#include "runtime/vfs/backends/host_ro_fs.hpp"
 #include "runtime/vfs/dev_file_system.hpp"
 #include "runtime/vfs/virtual_file_system.hpp"
 
@@ -51,6 +53,41 @@ constexpr uint32_t kTrapPage[] = {
 static_assert(threads::kSignalRestorerOffset == 2 * sizeof(uint32_t));
 // bionic_call_ifunc_resolver.cpp passes (HWCAP | _IFUNC_ARG_HWCAP, &arg).
 constexpr uint64_t kIfuncHwcap = 1ULL << 62;
+
+Result<std::string> readOnlyInput(const std::vector<std::string> &roots, std::string_view relative)
+{
+	for (const auto &root : roots)
+	{
+		auto file = vfs::HostRoFs(root).resolve(relative);
+		if (file.ok()) return std::move(file).value().path;
+		if (file.error().code != ErrorCode::NotFound || file.error().path_miss == PathMiss::LinkTarget)
+			return file.error();
+	}
+	return std::string{};
+}
+
+Result<std::string> readBindSnapshot(const std::string &path)
+{
+	constexpr size_t limit = 1024 * 1024;
+	if (path.empty() || path.find('\0') != path.npos)
+		return Error{ ErrorCode::InvalidArgument, "invalid bind snapshot path" };
+	std::error_code error;
+	if (!std::filesystem::is_regular_file(path, error))
+		return Error{ ErrorCode::InvalidArgument, "bind snapshot must be a readable regular file" };
+	std::ifstream input(path, std::ios::binary);
+	if (!input) return Error{ ErrorCode::InvalidArgument, "cannot open bind snapshot" };
+
+	// Read one extra byte so a growing log cannot be accepted as a truncated snapshot.
+	std::string log(limit + 1, '\0');
+	input.read(log.data(), static_cast<std::streamsize>(log.size()));
+	if (input.bad() || (input.fail() && !input.eof()))
+		return Error{ ErrorCode::Internal, "cannot read bind snapshot" };
+	log.resize(static_cast<size_t>(input.gcount()));
+	if (log.empty()) return Error{ ErrorCode::InvalidArgument, "empty bind snapshot" };
+	if (log.size() > limit) return Error{ ErrorCode::InvalidArgument, "bind snapshot exceeds 1 MiB" };
+	if (log.find('\0') != log.npos) return Error{ ErrorCode::InvalidArgument, "bind snapshot contains NUL" };
+	return log;
+}
 
 // A fault or a timed-out host call leaves the guest mid-instruction; the
 // instance cannot accept another call after either.
@@ -518,15 +555,22 @@ Result<std::unique_ptr<RuntimeInstance> > RuntimeInstance::create(const RuntimeC
 	return create(config, ignored);
 }
 
-Result<std::unique_ptr<RuntimeInstance> > RuntimeInstance::create(const RuntimeConfig &config, Input &failed_input)
+Result<std::unique_ptr<RuntimeInstance> > RuntimeInstance::create(const RuntimeConfig &requested, Input &failed_input)
 {
 	failed_input = Input::None;
-	if (config.initialization && config.initialization->expired())
+	if (requested.verified_archive_path && !requested.dex_context)
+		return Error{ ErrorCode::InvalidArgument, "verified archive requires a DEX context" };
+	if (requested.dex_context && !requested.bind_snapshot_path)
+		return Error{ ErrorCode::InvalidArgument, "DEX context requires a binding snapshot" };
+	if (requested.bind_snapshot_path && (requested.dex_loader_path.empty() || requested.apk_install_context))
+		return Error{ ErrorCode::InvalidArgument, "bind snapshot requires a standalone DEX loader" };
+	if (requested.initialization && requested.initialization->expired())
 	{
-		return config.initialization->timeout();
+		return requested.initialization->timeout();
 	}
 	auto impl = std::make_unique<Impl>();
-	impl->config = config;
+	auto &config = impl->config;
+	config = requested;
 
 	impl->events = std::make_unique<observer::EventBus>();
 	if (config.monitor)
@@ -613,12 +657,44 @@ Result<std::unique_ptr<RuntimeInstance> > RuntimeInstance::create(const RuntimeC
 			if (!installed.ok()) return installed.error();
 		}
 	}
+	if (!config.dex_strings.empty() && (config.dex_loader_path.empty() || config.apk_install_context))
+		return Error{ ErrorCode::InvalidArgument, "DEX string inputs require a standalone DEX loader" };
 	if (!config.dex_loader_path.empty())
 	{
+		jni::JavaWorld::BootResolver boot;
+		if (!config.apk_install_context && !config.filesystem_roots.empty())
+		{
+			// Resolve only on demand, and never use the writable layer for boot declarations.
+			boot = [roots = config.filesystem_roots](std::string_view relative) {
+				return readOnlyInput(roots, relative);
+			};
+		}
 		auto installed = java_world->installSupplement(config.dex_loader_path, [state = impl.get()] {
-			state->scheduler->requestStop();
-		});
+			if (state->scheduler) state->scheduler->requestStop();
+		}, std::move(boot), config.apk_install_context.has_value());
 		if (!installed.ok()) return installed.error();
+		if (config.bind_snapshot_path)
+		{
+			auto log = readBindSnapshot(*config.bind_snapshot_path);
+			if (!log.ok()) return log.error();
+			auto bound = java_world->provideBindSnapshot(config.device.process_name, log.value());
+			if (!bound.ok()) return bound.error();
+			// Match the installed worker's application identity in bionic, the VFS,
+			// scheduler and JNI. The host process credentials do not change.
+			config.device.uid = bound.value();
+			config.device.gid = bound.value();
+			if (config.dex_context)
+			{
+				const auto &[owner, field] = *config.dex_context;
+				auto context = java_world->provideDexContext(owner, field);
+				if (!context.ok()) return context.error();
+			}
+		}
+		for (const auto &[key, value] : config.dex_strings)
+		{
+			auto input = java_world->provideDexString(key.first, key.second, value);
+			if (!input.ok()) return input.error();
+		}
 	}
 	auto jni_state = jni::JniState::create(impl->memory,
 		*impl->thunks,
@@ -678,11 +754,22 @@ Result<std::unique_ptr<RuntimeInstance> > RuntimeInstance::create(const RuntimeC
 	auto property_table = props::PropertyTable::forDevice(config.device);
 	if (!config.property_file.empty())
 	{
-		auto applied = property_table.applyFile(config.property_file);
+		// Keep explicit inputs distinct from device profile defaults, while
+		// using the same parsed property bytes for JNI and bionic.
+		props::PropertyTable input;
+		auto applied = input.applyFile(config.property_file);
 		if (!applied.ok())
 		{
 			failed_input = Input::PropertyFile;
 			return applied.error();
+		}
+		for (const auto &[key, value] : input.entries()) property_table.set(key, value);
+		if (!config.dex_loader_path.empty() && !config.apk_install_context)
+		{
+			auto &world = impl->jni->world();
+			jni::envs::installBuildProperties(world, input);
+			const auto &entries = property_table.entries();
+			world.provideProcessData({ entries.begin(), entries.end() }, config.device.uid);
 		}
 	}
 	auto property_files = props::PropertyFiles::build(property_table);
@@ -721,6 +808,22 @@ Result<std::unique_ptr<RuntimeInstance> > RuntimeInstance::create(const RuntimeC
 	vfs_config.clock = &impl->clock;
 	impl->files =
 		std::make_unique<vfs::VirtualFileSystem>(impl->memory, std::move(vfs_config));
+	if (config.verified_archive_path)
+	{
+		auto &world = impl->jni->world();
+		auto source = world.boundArchivePath();
+		if (!source.starts_with('/')) return Error{ ErrorCode::InvalidArgument, "missing bound APK path" };
+		auto apk = readOnlyInput(config.filesystem_roots, source.substr(1));
+		if (!apk.ok()) return apk.error();
+		if (apk.value().empty()) return Error{ ErrorCode::NotFound, "bound base APK missing from read-only roots" };
+		// Check the actual guest view too. A writable overlay can shadow a valid lower archive.
+		auto visible = impl->files->resolveHostExecutable(source);
+		if (!visible.ok()) return visible.error();
+		if (visible.value() != apk.value())
+			return Error{ ErrorCode::InvalidArgument, "guest APK shadows the verified read-only input" };
+		auto provided = world.provideVerifiedArchive(*config.verified_archive_path, apk.value(), config.dex_loader_path);
+		if (!provided.ok()) return provided.error();
+	}
 	impl->modules->setHostPathIdentityResolver([files = impl->files.get()](std::string_view path) {
 		return files->guestPathForHostExecutable(path);
 	});
@@ -930,7 +1033,7 @@ Result<void> RuntimeInstance::installJavaEnvironment(JavaEnvironmentInstaller in
 		return Error{ ErrorCode::InvalidArgument,
 			"install Java environments before loading any module" };
 	}
-	impl_->external_java_world = true;
+	impl_->custom_java_world = true;
 	return installer(impl_->jni->world());
 }
 
@@ -941,7 +1044,6 @@ Result<void> RuntimeInstance::installManagedCode(std::shared_ptr<jni::ManagedCod
 	{
 		return Error{ ErrorCode::InvalidArgument, "install the ART backend before loading any module" };
 	}
-	impl_->external_java_world = true;
 	return impl_->jni->world().installManagedCode(std::move(backend), [scheduler = impl_->scheduler.get()] {
 		scheduler->requestStop();
 	});
@@ -962,9 +1064,9 @@ Result<RuntimeInstance::ProcessClone> RuntimeInstance::createProcessClone(thread
 	// Hold one coherent caller context, module state and address space while
 	// peer guest threads are paused. SVC callers already own this recursive lock.
 	auto execution = impl_->scheduler->lockExecution();
-	if (impl_->external_java_world)
+	if (impl_->custom_java_world)
 	{
-		return Error{ ErrorCode::Unsupported, "fork after a custom Java environment or external managed backend installation" };
+		return Error{ ErrorCode::Unsupported, "fork after a custom Java environment installation" };
 	}
 	auto context = impl_->scheduler->saveThreadContext(caller);
 	if (!context.ok())
@@ -994,7 +1096,7 @@ Result<RuntimeInstance::ProcessClone> RuntimeInstance::createProcessClone(thread
 		return child.error();
 	}
 	std::unique_ptr<RuntimeInstance> instance = std::move(child).value();
-	if (auto supported = impl_->jni->checkForkState(*instance->impl_->jni); !supported.ok())
+	if (auto supported = instance->impl_->jni->inheritForkState(*impl_->jni); !supported.ok())
 	{
 		return supported.error();
 	}
@@ -1229,8 +1331,15 @@ Result<RuntimeInstance::LibraryLoadInfo> RuntimeInstance::loadLibraryWithInfo(st
 	return loadModule(path, {});
 }
 
+Result<RuntimeInstance::LibraryLoadInfo> RuntimeInstance::loadLibraryWithInfo(std::string_view path,
+	LibraryLoadProgress &progress)
+{
+	progress = {};
+	return loadModule(path, {}, &progress);
+}
+
 Result<RuntimeInstance::LibraryLoadInfo> RuntimeInstance::loadModule(std::string_view path,
-	const ModuleLoadHook &before_initializers)
+	const ModuleLoadHook &before_initializers, LibraryLoadProgress *progress)
 {
 	std::unique_lock entry(impl_->jni_entry, std::try_to_lock);
 	if (!entry.owns_lock())
@@ -1294,33 +1403,58 @@ Result<RuntimeInstance::LibraryLoadInfo> RuntimeInstance::loadModule(std::string
 		}
 	}
 
-	// IFUNC resolvers are guest code. They cannot run while this thread holds
-	// the execution lock, so they run here, on the main guest thread, and the
-	// resulting addresses are patched back under the lock.
-	for (const loader::IfuncFixup &fixup : ifunc_fixups)
+	// Commit each result before the next resolver sees the image. Both
+	// actions run on the guest thread under the same execution lock.
+	if (!ifunc_fixups.empty())
 	{
-		const std::array<uint64_t, 8> args = { kIfuncHwcap, impl_->ifunc_arg.value() };
-		auto call = impl_->scheduler->callFunction(fixup.resolver, args);
+		const auto &monitor = impl_->config.monitor;
+		size_t committed = 0;
+		size_t verified = 0;
+		auto record = [&](const char *status) {
+			if (monitor) monitor->record(impl_->monitor_image, impl_->config.pid, impl_->config.tid,
+				"loader", "ifunc", status, committed, ifunc_fixups.size());
+		};
+		auto commit = [&](uint64_t result) -> Result<std::optional<GuestVA>> {
+			if (impl_->scheduler->stopping())
+				return Error{ ErrorCode::InvalidArgument, "the instance is stopping" };
+			const auto &fixup = ifunc_fixups[committed];
+			const uint64_t value = result + fixup.addend;
+			impl_->modules->retainIfuncProvider(fixup, GuestVA{ result });
+			auto written = impl_->memory.write(fixup.place, &value, sizeof(value));
+			if (!written.ok()) return written.error();
+			if (monitor)
+			{
+				uint64_t stored = 0;
+				if (impl_->memory.read(fixup.place, &stored, sizeof(stored)).ok() && stored == value)
+					++verified;
+			}
+			if (++committed == ifunc_fixups.size()) return std::optional<GuestVA>{};
+			return std::optional<GuestVA>{ ifunc_fixups[committed].resolver };
+		};
+
+		Arm64Call frame;
+		frame.x = { kIfuncHwcap, impl_->ifunc_arg.value() };
+		record("started");
+		auto call = impl_->scheduler->callFrame(ifunc_fixups.front().resolver, frame, {}, nullptr, commit);
+		if (monitor && committed != 0)
+			monitor->record(impl_->monitor_image, impl_->config.pid, impl_->config.tid, "loader",
+				"ifunc_readback", verified == ifunc_fixups.size() ? "matched" : "incomplete", verified, committed);
 		if (auto error = impl_->synchronizeExecutionError(call.ok() ? nullptr : &call.error()))
 		{
+			record("failed");
 			return *error;
 		}
 		if (!call.ok())
 		{
+			record(impl_->scheduler->stopping() ? "stopped" : "failed");
 			return aborted(call.error());
 		}
 		if (call.value().exit_code.has_value())
 		{
+			record("exited");
 			return aborted(Error{ ErrorCode::Unsupported, "an IFUNC resolver called exit_group" });
 		}
-		const uint64_t value = call.value().return_value + fixup.addend;
-		auto execution = impl_->scheduler->lockExecution();
-		impl_->modules->retainIfuncProvider(fixup, GuestVA{ call.value().return_value });
-		auto written = impl_->memory.write(fixup.place, &value, sizeof(value));
-		if (!written.ok())
-		{
-			return aborted(written.error());
-		}
+		record("completed");
 	}
 
 	// Updating the CFI shadow may change the VMA table while another
@@ -1369,6 +1503,11 @@ Result<RuntimeInstance::LibraryLoadInfo> RuntimeInstance::loadModule(std::string
 	{
 		return LibraryLoadInfo{ handle, std::nullopt };
 	}
+	if (progress)
+	{
+		progress->constructors_planned = std::count_if(initializers.begin(), initializers.end(),
+			[handle](const auto &initializer) { return initializer.handle == handle; });
+	}
 	if (preparing) init->enter(phase + ".constructor");
 	for (const loader::Initializer &initializer : initializers)
 	{
@@ -1387,8 +1526,9 @@ Result<RuntimeInstance::LibraryLoadInfo> RuntimeInstance::loadModule(std::string
 		}
 		if (call.value().exit_code.has_value())
 		{
-			return aborted(Error{ ErrorCode::Unsupported, "a module constructor called exit_group" });
+			return aborted(Error{ ErrorCode::Unsupported, call.value().terminationDescription() + " during a module constructor" });
 		}
+		if (progress && initializer.handle == handle) ++progress->constructors_completed;
 	}
 
 	// JNI_OnLoad, when exported by the module being loaded, runs after its
@@ -1407,6 +1547,7 @@ Result<RuntimeInstance::LibraryLoadInfo> RuntimeInstance::loadModule(std::string
 	if (jni_on_load.has_value())
 	{
 		if (preparing) init->enter(phase + ".JNI_OnLoad");
+		if (progress) progress->on_load = LibraryLoadProgress::OnLoad::Requested;
 		auto call = impl_->jni->callOnLoad(*impl_->scheduler, jni_on_load.value());
 		if (auto error = impl_->synchronizeExecutionError(call.ok() ? nullptr : &call.error()))
 		{
@@ -1422,9 +1563,14 @@ Result<RuntimeInstance::LibraryLoadInfo> RuntimeInstance::loadModule(std::string
 		}
 		if (call.value().exit_code.has_value())
 		{
-			return Error{ ErrorCode::Unsupported, "JNI_OnLoad called exit_group" };
+			return Error{ ErrorCode::Unsupported, call.value().terminationDescription() + " during JNI_OnLoad" };
 		}
 		const int32_t version = static_cast<int32_t>(call.value().return_value);
+		if (progress)
+		{
+			progress->on_load = LibraryLoadProgress::OnLoad::Returned;
+			progress->on_load_result = version;
+		}
 		if (version == jni::kJniErr)
 		{
 			return Error{ ErrorCode::Unsupported, "JNI_OnLoad returned -1 (JNI_ERR)" };
@@ -1439,6 +1585,7 @@ Result<RuntimeInstance::LibraryLoadInfo> RuntimeInstance::loadModule(std::string
 		}
 		return LibraryLoadInfo{ handle, version };
 	}
+	if (progress) progress->on_load = LibraryLoadProgress::OnLoad::NotFound;
 	return LibraryLoadInfo{ handle, std::nullopt };
 }
 

@@ -497,6 +497,7 @@ int64_t sysPipe2(SyscallContext &ctx)
 		(void)ctx.vfs.close(write_end.value());
 		return kError(kEfault);
 	}
+	if (ctx.monitor) ctx.event.pipe_inode = buffer->inode;
 	return 0;
 }
 

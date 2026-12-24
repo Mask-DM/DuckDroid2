@@ -111,6 +111,7 @@ struct FieldRecord
 	bool is_static = false;
 	bool managed = false;
 	bool declaration_only = false;
+	bool writable_dex_string = false;
 };
 
 // Bump allocator for guest-visible JNI metadata (handles, method records,
@@ -142,7 +143,22 @@ class JavaWorld
 	// Adding a source does not select it. installSupplement selects a child
 	// of the current default for the worker's JNI entry point.
 	Result<uint64_t> addDexLoader(std::string path, uint64_t parent = 0);
-	Result<void> installSupplement(std::string path, std::function<void()> on_fault);
+	// Cache successful loader-zero path resolutions, including absent archives
+	// (empty paths). Resolver errors propagate without recording a miss.
+	using BootResolver = std::function<Result<std::string>(std::string_view)>;
+	Result<void> installSupplement(std::string path, std::function<void()> on_fault,
+		BootResolver boot = {}, bool installed = false);
+	// Read-only inputs for static fields declared in the boot archive, keyed by owner.name:signature.
+	void provideFrameworkField(std::string field, std::string value);
+	// Back ROM queries with the same property table and uid used by the native runtime.
+	void provideProcessData(std::unordered_map<std::string, std::string> properties, uint32_t uid);
+	// Read the pre-Application binding recorded by HostAppProcess.
+	Result<uint32_t> provideBindSnapshot(std::string_view package, std::string_view log);
+	Result<void> provideDexContext(std::string_view owner, std::string_view field);
+	[[nodiscard]] std::string_view boundArchivePath() const;
+	Result<void> provideVerifiedArchive(const std::string &facts, const std::string &apk, const std::string &dex);
+	// An explicit snapshot for a verified, read-only static String access in the input DEX.
+	Result<void> provideDexString(std::string_view owner, std::string_view field, std::string value);
 	[[nodiscard]] uint64_t defaultLoader() const { return default_loader_; }
 	[[nodiscard]] uint64_t parentLoader(uint64_t loader) const { return loaders_.at(loader).parent; }
 	[[nodiscard]] std::optional<uint64_t> definingLoader(uint64_t class_object) const;
@@ -205,6 +221,7 @@ class JavaWorld
 	// Keep the model and ART load failures distinct from a missing class.
 	Result<uint64_t> resolveClass(std::string_view descriptor);
 	Result<uint64_t> resolveClass(std::string_view descriptor, uint64_t loader, bool own_only = false);
+	[[nodiscard]] bool isStandaloneDexLoader(uint64_t id) const { return id && id == standalone_loader_; }
 	[[nodiscard]] bool hasDexDeclarations() const { return loaders_.size() > 1; }
 	[[nodiscard]] bool hasManagedCode() const { return managed_code_ != nullptr; }
 	// JNI FindClass reaches array types this way: returns the declared array
@@ -222,14 +239,15 @@ class JavaWorld
 	};
 	Result<uint64_t> findArrayClass(std::string_view descriptor, uint64_t loader,
 		ArrayLookup *lookup = nullptr);
-	Result<uint64_t> classLookupException(std::string_view missing, uint32_t tid);
+	Result<uint64_t> lookupException(std::string_view type, std::string_view message, uint32_t tid);
 	// Returns the method id, or 0. Searches the class and its superclasses.
 	[[nodiscard]] uint64_t findMethod(uint64_t class_object,
 		std::string_view name,
 		std::string_view signature,
 		bool is_static) const;
+	// Only a conclusive negative lookup in the managed runtime sets managed_miss.
 	Result<uint64_t> resolveMethod(uint64_t class_object, std::string_view name,
-		std::string_view signature, bool is_static);
+		std::string_view signature, bool is_static, bool *managed_miss = nullptr);
 	std::optional<Error> takeManagedCodeError();
 	[[nodiscard]] uint64_t findField(uint64_t class_object,
 		std::string_view name,
@@ -334,7 +352,7 @@ class JavaWorld
 	}
 
     private:
-	enum class ClassSource { Local, Managed, ApkDex, BootApi };
+	enum class ClassSource { Local, Managed, ApkDex, BootApi, FrameworkDex };
 	struct ClassRecord
 	{
 		std::string descriptor;
@@ -357,6 +375,7 @@ class JavaWorld
 	{
 		uint64_t class_object = 0;
 		bool is_class = false;
+		bool archive_read_only = false;
 		uint64_t managed_id = 0;
 		std::unordered_map<uint64_t, uint64_t> fields; // field id -> value
 		// Array payload; array_storage is a guest address in the JNI arena.
@@ -377,7 +396,9 @@ class JavaWorld
 	Result<uint64_t> resolveHierarchy(std::string_view descriptor, uint64_t loader, bool own_only,
 		const ClassRecord *child);
 	Result<void> importDexMembers(uint64_t owner, const DexClass &definition);
+	Result<std::optional<DexClass>> lookupBootClass(std::string_view name);
 	Error managedError(Error error);
+	Error unavailableField(const FieldRecord &field);
 	Result<uint64_t> importNativeMethod(const ClassRecord &klass, std::string_view name,
 		std::string_view signature, std::optional<bool> required_static);
 	Result<uint64_t> importManagedValue(Result<ManagedValue> result, ValueKind kind,
@@ -416,7 +437,39 @@ class JavaWorld
 		std::unordered_map<std::string, size_t> classes;
 	};
 	std::vector<Loader> loaders_;
+	struct BootArchive
+	{
+		bool resolved = false;
+		std::unique_ptr<DexDeclarations> dex;
+	};
+	BootResolver boot_resolver_;
+	BootArchive framework_, core_libart_;
+	struct ProcessData
+	{
+		std::unordered_map<std::string, std::string> properties;
+		uint32_t uid;
+		uint64_t empty_string = 0;
+	};
+	std::optional<ProcessData> process_data_;
+	void bindProcessQuery(std::string_view owner, MethodRecord &entry);
+	struct BindSnapshot
+	{
+		std::string package;
+		uint64_t thread = 0;
+		uint64_t package_string = 0;
+		std::string code_path;
+		uint64_t context = 0;
+		uint64_t path_string = 0;
+	};
+	std::optional<BindSnapshot> binding_;
+	Result<void> bindActivityThread(uint64_t owner);
+	Result<uint64_t> boundPackageName();
+	Result<uint64_t> bindDexReaders(std::string_view owner, std::string_view name, std::string_view type);
+	[[nodiscard]] bool isSnapshotReference(uint64_t object) const;
+	std::unordered_map<std::string, std::string> framework_fields_;
+	std::unordered_map<uint64_t, std::string> dex_strings_;
 	uint64_t default_loader_ = 0;
+	uint64_t standalone_loader_ = 0;
 	[[nodiscard]] uint64_t findClass(std::string_view descriptor, uint64_t loader) const;
 	Result<uint64_t> declareInLoader(std::string_view descriptor, uint64_t super_class, uint64_t loader,
 		Construction construction = Construction::Local);

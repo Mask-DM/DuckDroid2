@@ -5,11 +5,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "common/error/result.hpp"
@@ -111,6 +113,9 @@ struct RuntimeConfig
 
 	// Host path to the Android linker configuration for the guest executable.
 	std::string linker_config;
+	// A library can keep its own search paths until execve selects a new image.
+	// Empty preserves the caller's linker_config across exec.
+	std::string exec_linker_config;
 
 	// Host directories exposed to guest file syscalls, read-only. Each root
 	// represents guest "/" (so a root holding `system/lib64/libc.so` answers
@@ -130,6 +135,13 @@ struct RuntimeConfig
 	// from source_dir in the first root. No Java code runs in this mode.
 	std::optional<jni::ApkInstallContext> apk_install_context;
 	std::string dex_loader_path;
+	// Offline HostAppProcess binding log for the standalone DEX and device.process_name.
+	std::optional<std::string> bind_snapshot_path;
+	std::optional<std::pair<std::string, std::string>> dex_context;
+	// Offline Android SDK verification record for the bound package's APK.
+	std::optional<std::string> verified_archive_path;
+	// Read-only static String inputs keyed by the declaring class and field in the standalone DEX.
+	std::map<std::pair<std::string, std::string>, std::string> dex_strings;
 
 	// Device identity: uname, /proc synthesis, stat owner, auxv hwcap and the
 	// process name. Target packs override the fields they need.
@@ -219,8 +231,19 @@ class RuntimeInstance
 		// Empty when this load did not invoke JNI_OnLoad (including disabled initializers).
 		std::optional<int32_t> jni_on_load_version;
 	};
-	// Reports the result of this same initialization, without re-entering guest code.
+	// For this load only. Count callbacks collected for this handle, not ELF
+	// slots, dependency constructors or constructors from an earlier load.
+	struct LibraryLoadProgress
+	{
+		uint64_t constructors_planned = 0;
+		uint64_t constructors_completed = 0;
+		enum class OnLoad { NotReached, NotFound, Requested, Returned };
+		OnLoad on_load = OnLoad::NotReached;
+		std::optional<int32_t> on_load_result;
+	};
 	Result<LibraryLoadInfo> loadLibraryWithInfo(std::string_view path);
+	// Caller-owned output is reset on entry and also valid on error.
+	Result<LibraryLoadInfo> loadLibraryWithInfo(std::string_view path, LibraryLoadProgress &progress);
 
 	struct ModuleRange
 	{
@@ -390,7 +413,8 @@ class RuntimeInstance
 	Result<CallResult> resumeProcessClone(const std::shared_ptr<process::Context> &context);
 
 	using ModuleLoadHook = std::function<Result<void>(uint64_t)>;
-	Result<LibraryLoadInfo> loadModule(std::string_view path, const ModuleLoadHook &before_initializers);
+	Result<LibraryLoadInfo> loadModule(std::string_view path, const ModuleLoadHook &before_initializers,
+		LibraryLoadProgress *progress = nullptr);
 	std::optional<Error> takeManagedCodeError();
 	Result<GuestVA> prepareInitialStack(const loader::Module &module, const std::vector<std::string> &arguments,
 		const std::vector<std::string> &environment);

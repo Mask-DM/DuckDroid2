@@ -390,6 +390,13 @@ Outcome<std::unique_ptr<AndroidInstallation>> prepareInstallation(const std::fil
 		if (library.value().starts_with("assets/") && entry == "application")
 			return fail(Code::BadArgument, "an explicit APK asset requires entry=library or entry=attach");
 		command.emplace_back("--library=" + library.value());
+		if (const auto inputs = arguments.find("library_inputs");
+			inputs != arguments.end() && inputs->contains("asset_copy"))
+		{
+			if (!library.value().starts_with("assets/"))
+				return fail(Code::BadArgument, "asset_copy requires an assets/ library");
+			command.emplace_back("--asset-copy=" + givenText(*inputs, "asset_copy"));
+		}
 	}
 	if (init) init->enter("apk_install");
 	const auto apps = environment / "apps";
@@ -566,6 +573,7 @@ Outcome<std::string> configureInstalledLibrary(const AndroidInstallation &instal
 		config.filesystem_write_root = state.string();
 		config.mmap_immutable_roots = true;
 		config.library_search_paths = std::move(search);
+		config.exec_linker_config = (environment / "ld.config.txt").string();
 		config.apk_libraries = std::move(embedded);
 		return path;
 	}

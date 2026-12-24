@@ -158,10 +158,12 @@ struct JavaUsage
 	std::optional<ArtProcessUsage> art;
 	uint64_t local_classes = 0;
 	uint64_t imported_classes = 0;
-	// Set only for host-side APK declaration lookup. Zero means no DEX read.
+	// Application and supplementary DEX counts exclude the ROM archive.
 	std::optional<uint64_t> dex_files;
 	uint64_t dex_classes = 0;
 	uint64_t boot_api_classes = 0;
+	uint64_t framework_classes = 0;
+	uint64_t framework_dex_files = 0;
 	uint64_t imported_objects = 0;
 	uint64_t peak_imported_objects = 0;
 	uint64_t released_objects = 0;
@@ -183,6 +185,8 @@ class ManagedCodeBackend
 	virtual std::optional<ArtProcessUsage> artProcessUsage() const { return std::nullopt; }
 	// A missing class is nullopt. An existing root class has an empty parent.
 	virtual Result<std::optional<std::string>> lookupClass(std::string_view descriptor) = 0;
+	// A negative result means no matching declaration. Unsupported operations
+	// may still resolve as native methods and do not prove absence.
 	virtual Result<bool> hasMethod(std::string_view descriptor, std::string_view name,
 		std::string_view signature, bool is_static) = 0;
 	// A missing native method is nullopt. true denotes static and false denotes instance.
@@ -252,6 +256,12 @@ class ManagedCodeBackend
 	// The original package Context exists before the Application is attached.
 	// Sessions without a bound package return a null ManagedValue.
 	virtual Result<ManagedValue> packageContext() = 0;
+	// Explicit, one-shot static inputs for a bound package, before loading the target.
+	virtual Result<void> bindLibraryInputs(std::string_view, std::string_view, std::string_view,
+		std::string_view, std::string_view)
+	{
+		return Error{ ErrorCode::Unsupported, "backend does not support library inputs" };
+	}
 };
 
 } // namespace duckemu::runtime::jni

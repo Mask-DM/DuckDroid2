@@ -3,51 +3,29 @@
 
 namespace duckemu::runtime::jni
 {
+bool validInternalClassName(std::string_view name)
+{
+	return !name.empty() && name.find_first_of(":.[;") == name.npos && name.find('\0') == name.npos &&
+		!name.starts_with('/') && !name.ends_with('/') && name.find("//") == name.npos;
+}
+
 namespace
 {
 
 bool skipObjectDescriptor(std::string_view signature, size_t &pos)
 {
-	// L<class>; -- arrays are represented as Object too, but their element
-	// count is not known at parse time.
-	if (signature[pos] == '[')
-	{
-		while (pos < signature.size() && signature[pos] == '[')
-		{
-			++pos;
-		}
-		if (pos >= signature.size())
-		{
-			return false;
-		}
-		if (signature[pos] == 'L')
-		{
-			const size_t end = signature.find(';', pos);
-			if (end == std::string_view::npos)
-			{
-				return false;
-			}
-			pos = end + 1;
-			return true;
-		}
-		bool ok = false;
-		const ValueKind element = valueKindOf(signature[pos], &ok);
-		if (!ok || element == ValueKind::Void || element == ValueKind::Object)
-		{
-			return false;
-		}
-		++pos;
-		return true;
-	}
+	const size_t start = pos;
+	while (pos < signature.size() && signature[pos] == '[') ++pos;
+	if (pos == signature.size() || pos - start > 255) return false;
 	if (signature[pos] != 'L')
 	{
-		return false;
+		if (pos == start) return false;
+		bool ok = false;
+		const ValueKind element = valueKindOf(signature[pos++], &ok);
+		return ok && element != ValueKind::Void && element != ValueKind::Object;
 	}
-	const size_t end = signature.find(';', pos);
-	if (end == std::string_view::npos)
-	{
-		return false;
-	}
+	const size_t end = signature.find(';', ++pos);
+	if (end == signature.npos || !validInternalClassName(signature.substr(pos, end - pos))) return false;
 	pos = end + 1;
 	return true;
 }

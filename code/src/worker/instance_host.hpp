@@ -2,10 +2,12 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "common/arm64_store.hpp"
@@ -32,6 +34,10 @@ struct InstanceHostConfig
 	std::shared_ptr<const runtime::vfs::ApkLibraries> apk_libraries;
 	std::optional<runtime::jni::ApkInstallContext> apk_install_context;
 	std::string dex_loader_path;
+	std::optional<std::string> bind_snapshot_path;
+	std::optional<std::pair<std::string, std::string>> dex_context;
+	std::optional<std::string> verified_archive_path;
+	std::map<std::pair<std::string, std::string>, std::string> dex_strings;
 	std::string trace_path;
 	std::shared_ptr<runtime::observer::SvcTraceStatus> trace_status;
 	std::string linker_config;

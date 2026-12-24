@@ -1120,7 +1120,30 @@ static void uc_tb_flush(struct uc_struct *uc) {
  * the intersection in each block, even for a non-page-aligned host base. */
 static void invalidate_host_range(struct uc_struct *uc, uintptr_t base, uint64_t size)
 {
+    RAMList *list = &uc->ram_list;
     RAMBlock *block;
+    uintptr_t page = base >> TARGET_PAGE_BITS;
+    size_t slot = page % ARRAY_SIZE(list->aliases);
+    uint64_t bit = UINT64_C(1) << slot;
+    RAMPageAliases *aliases = &list->aliases[slot];
+    bool cacheable = size && !list->unaligned_blocks &&
+                     size <= TARGET_PAGE_SIZE - (base & (TARGET_PAGE_SIZE - 1));
+
+    /* With aligned blocks, any intersection covers the entire host page.
+     * Reuse only the complete mapping list, never a previous invalidation. */
+    if (cacheable && (list->aliases_valid & bit) && aliases->page == page) {
+        for (unsigned i = 0; i < aliases->count; i++) {
+            block = aliases->blocks[i];
+            ram_addr_t start = block->offset + (base - (uintptr_t)block->host);
+            tb_invalidate_phys_range(uc, start, start + size);
+        }
+        return;
+    }
+
+    if (cacheable) {
+        list->aliases_valid &= ~bit;
+        aliases->count = 0;
+    }
     RAMBLOCK_FOREACH(block) {
         uintptr_t from = (uintptr_t)block->host;
         uintptr_t common = MAX(base, from);
@@ -1128,8 +1151,19 @@ static void invalidate_host_range(struct uc_struct *uc, uintptr_t base, uint64_t
         if (off < block->used_length && common - base < size) {
             uint64_t len = MIN(block->used_length - off, size - (common - base));
             ram_addr_t start = block->offset + off;
+            if (cacheable) {
+                if (aliases->count == ARRAY_SIZE(aliases->blocks)) {
+                    cacheable = false;
+                } else {
+                    aliases->blocks[aliases->count++] = block;
+                }
+            }
             tb_invalidate_phys_range(uc, start, start + len);
         }
+    }
+    if (cacheable && aliases->count) {
+        aliases->page = page;
+        list->aliases_valid |= bit;
     }
 }
 

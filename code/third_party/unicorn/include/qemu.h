@@ -42,6 +42,13 @@ typedef struct {
     hwaddr len;
 } BounceBuffer;
 
+/* Short alias lists fit inline. Longer lists are always walked in full. */
+typedef struct {
+    uintptr_t page;
+    unsigned count;
+    RAMBlock *blocks[4];
+} RAMPageAliases;
+
 // This struct is originally from qemu/include/exec/ramlist.h
 typedef struct RAMList {
     bool freed;
@@ -56,6 +63,9 @@ typedef struct RAMList {
         uintptr_t page;
         RAMBlock *block;
     } host_cache[64];
+    /* Invalidation needs all mappings, independently of first-match lookup. */
+    uint64_t aliases_valid;
+    RAMPageAliases aliases[64];
 } RAMList;
 
 #endif

@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
@@ -76,6 +77,9 @@ struct CallResult
 	std::optional<int32_t> exit_code;
 	uint32_t termination_signal = 0;
 	std::optional<GuestSignalSource> guest_signal_source;
+
+	// A signal also supplies a shell-style exit code. It does not imply exit_group.
+	[[nodiscard]] std::string terminationDescription() const;
 };
 
 struct CallRequest

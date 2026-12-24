@@ -480,11 +480,81 @@ delegates to the installed base APK. The worker verifies the first DEX
 before initialization and checks additional entries on demand. This option
 accepts one source and cannot be combined with an ART worker.
 
+For standalone use without `--apk-install` or ART, add `--filesystem-root ROM`.
+The boot loader (ID 0) resolves each archive separately on the first matching
+lookup. It reads `android/` and `com/android/internal/` declarations from
+`system/framework/framework.jar` and `dalvik/system/` declarations from
+`apex/com.android.art/javalib/core-libart.jar`. Each source uses the first
+match in read-only root order. Missing files leave delegation intact. A corrupt
+match fails the lookup. The writable layer is excluded.
+
+Public Android framework classes may provide read-only public static final
+String constants from the DEX encoded static values. Explicit properties take
+precedence. A direct store to the field in the class initializer excludes it
+from constant lookup. No initializer runs. The standalone DEX loader keeps
+its local `java/lang/ClassLoader` identity. To check both sources
+with the bundled multidex fixture and an Android 15 system root, run
+
+```sh
+build/tests/jni_world_test --boot-root "$ROM"
+```
+
+To check the superclass chain on the host, set `ROM` to the Android 15 root.
+`DEX` can be a single standard DEX file. Set `APPLICATION_SUBCLASS` to the
+slash-separated internal name of a class in that file that directly extends
+`android/app/Application`, such as `org/example/ExampleApp`.
+
+```sh
+build/tests/jni_world_test --framework-jar "$ROM/system/framework/framework.jar" "$DEX" "$APPLICATION_SUBCLASS"
+```
+
+For an additional field check, append a property file with nonempty
+`ro.product.model` and decimal `ro.build.version.sdk` to the host test.
+The standalone worker reads these values through `--property-file` when the
+ROM declares the matching static fields. See the [JNI contract](../../../docs/runtime-contract.md#apk-类声明与-jni-注册)
+for the available properties. No device profile defaults populate Java fields.
+
+For a standalone static String snapshot, append `--dex-string CLASS FIELD VALUE`
+to the worker command. Supply one value per field. The DEX must declare a
+public static no-argument String method consisting solely of `sget-object`
+of that same-class field and `return-object` of the same register. The host
+rejects synchronized methods and exception handlers. It materializes a single
+String per supplied field on first access. Paths also need a filesystem root.
+Keep sensitive values out of command lines and traces. To test identity and
+read-only behavior, append `FIELD READER VALUE` after the property file in the
+host test, using a field and method on `APPLICATION_SUBCLASS`.
+
+A standalone DEX loader also retains explicit JNI writes to its own plain
+static String fields. A stored null differs from a field with no known value.
+Fields bound by `--dex-string` remain read-only. Final and volatile fields,
+other loaders and installation-backed sources are excluded. The host does
+not run class initializers or write back to the input file.
+
+For a standalone worker, `--bind-snapshot LOG` reads one trusted Android 15
+bind-only log from the same installation. Verify its provenance before use.
+The four ordered process, binding, context and completion markers must agree
+with `--app`. The guest uses the recorded UID for both UID and GID. Only the
+recorded thread identity and package name are available. Add
+`--dex-context CLASS FIELD` for a verified static Context reader when the log
+also records the returned package Context and one initial arm64 base APK path.
+By default the two Context queries return the package name and code path.
+For an offline query against this package, add `--verified-archive FILE`.
+Generate the trusted record with the bundled `mcp/VerifiedArchive.java` and
+Android SDK Build Tools 35.0.0 before launching the worker. This requires an
+OpenSSL 3 Crypto build and the original base APK and primary DEX. Only flags
+0 and GET_SIGNATURES are supported for this single-signer, unrotated package.
+The caller must mount any requested file separately. These read-only snapshots
+carry no Binder connection, service implementation or live Java heap.
+See the [runtime contract](../../../docs/runtime-contract.md) for input limits.
+
 With `--init-so --apk-install RECORD` and no ART worker, the host verifies
 standard DEX entries in the staged base APK using Android 15 libdexfile.
-The worker reports distinct verified entries (`dex_files`), imported APK
-definitions (`dex_classes`) and public java.* class declarations
-(`boot_api_classes`). The public class table may omit hidden parents.
+
+The worker counts distinct verified DEX entries and imported classes from
+the base APK and explicit source in `dex_files` and `dex_classes`. It reports
+the corresponding ROM counts separately in `framework_dex_files` and
+`framework_classes`. Only imported public `java.*` declarations from libcore
+count toward `boot_api_classes`. The public class table may omit hidden parents.
 Direct superclass queries on table-only classes require ART. No Java code
 runs through this metadata reader. A configured ART worker owns all remote
 lookups, including failed ones. See the [JNI contract](../../../docs/runtime-contract.md#apk-类声明与-jni-注册).
@@ -765,8 +835,13 @@ executes Java code with the supplied arguments.
 
 Absent classes or signatures return `missing`. A method lookup matches the
 complete descriptor, including arrays. The wrong call kind and native
-methods return `unsupported`, except for the public platform reflection
-entries described below.
+methods return `unsupported`, with two exceptions for native methods.
+The worker supports the public platform reflection entries described below.
+An installed bind-only session also supports the boot class's static
+`com.android.internal.os.BinderInternal.getContextObject()Landroid/os/IBinder;`.
+The ROM implementation resolves handle zero. The local service manager and
+package service keep their Binder object identities. The method grant does
+not include other BinderInternal methods or reflective native invocations.
 When public method lookup misses on a class defined by an input loader,
 `method` and `instance-method` also check that class's own declarations.
 The complete descriptor and static modifier must match. For an ordinary
@@ -874,6 +949,15 @@ opens the session directly after setting `mInitialApplication` and skips both
 onCreate calls. Unhandled exceptions retain their original
 type in the startup receipt. There is no provider list from ActivityManager
 or custom instrumentation component. The helper JAR must match this source.
+
+When the manifest omits `android:name`, `ApplicationInfo.className` stays null
+in the component factory and package service. For an ordinary app without a
+process override, `LoadedApk` selects `android.app.Application` at instantiation.
+After creating `LoadedApk`, the helper runs the ROM's
+[StrictMode defaults](https://android.googlesource.com/platform/frameworks/base/+/cc8bb19595c661f5cf42f330457000e643c67d1b/core/java/android/os/StrictMode.java#1474)
+for the installed target SDK before creating the package Context. Local
+package and service manager transactions restore the caller's thread policy
+on return, including exceptional exits.
 
 Before constructing `LoadedApk`, the helper calls `ApplicationInfo.initForUser`
 for the current Android user and checks the UID and both data directories
@@ -996,6 +1080,54 @@ The worker loads the plugin through ART. The helper requests JVMTI 1.2
 through `JavaVM::GetEnv`. The deployment manifest checks the helper
 files but does not check the plugin separately.
 
+### Use the installed Application from DEX
+
+Use the [binding fixture](../../tests/fixtures/installed_art/BindingDefaultsFactory.java)
+with target SDK 35. Include the outer class and all nested classes in the signed APK.
+Set `android:appComponentFactory` to `org.duckdroid.art.BindingDefaultsFactory`.
+Set `android:name` to `org.duckdroid.art.BindingDefaultsFactory$Lifecycle`
+for direct construction, or to `org.duckdroid.art.BindingDefaultsFactory$Declared`
+to exercise a factory that returns a subclass. Set `LIFECYCLE_APK` to the APK path.
+
+```sh
+factory='org.duckdroid.art.BindingDefaultsFactory'
+probe='stage(Landroid/content/Context;Landroid/app/Application;Lorg/duckdroid/art/BindingDefaultsFactory$Lifecycle;Landroid/app/AppComponentFactory;Lorg/duckdroid/art/BindingDefaultsFactory;)Ljava/lang/String;'
+for phase in attach create; do
+  python3 build/duck.py dex "$LIFECYCLE_APK" --android-env "$ANDROID_ENV" \
+    --bind --application "$phase" --auto --call "$factory.$probe"
+done
+```
+
+Expect `result` to match the phase. The fixture checks that the factory created
+the injected Application exactly once. It also checks that the original package
+Context and the separate base Context used during attach resolve to that same
+Application. In both variants the selected type is `BindingDefaultsFactory$Lifecycle`.
+Omitting `--application` must fail automatic resolution of the Application.
+
+For a factory selection control, keep the same DEX, signer and
+`BindingDefaultsFactory$Lifecycle` application. Build a second APK whose
+`android:appComponentFactory` names a missing class such as
+`org.duckdroid.art.AbsentFactory`. Run both with `--bind --application create --auto`
+and `--call 'org.duckdroid.art.BindingDefaultsFactory$Lifecycle.getApplicationContext()Landroid/content/Context;'`.
+Check that `returned_application` is true for both. The missing-class APK
+should report the declared name and the selected `android.app.AppComponentFactory`
+separately. The factory-specific `stage` probe requires the custom factory.
+
+The standalone worker option `--art-dex-application attach|create` requires
+`--installed-art`. It uses the package loader, Android 15's
+`LoadedApk.makeApplicationInner(false, null)` and the installed factory.
+The create stage also calls `Instrumentation.callApplicationOnCreate`.
+The host verifies the current Application in ActivityThread and the package
+Context before serving any requests. No provider list is supplied by AMS.
+
+These sessions use the line protocol from the first reply. The timed internal
+`--art-attach-only` channel keeps its separate startup records. In the DEX
+session, `context` returns the Application, `package-context` the original
+ContextImpl, and `component-factory` the selected factory. `application-state`
+returns the phase and the two declared class names separated by tabs. An
+empty name means that the package omitted the declaration. Only the live
+object replies identify the actual classes.
+
 ### Bind an installed package before creating its Application
 
 Use `duckemu_worker --installed-art ... --art-bind-only` for an ARM64 ART session
@@ -1031,6 +1163,69 @@ frames. Check stderr for initialization diagnostics. This command-line mode
 is exclusive with `--art-dex-only`, `--art-startup-timing`, `--runtime-loaders`
 and the internal MCP startup channel. The MCP library entry retains its
 independent DEX loader and does not bind an ActivityThread.
+
+### Verify DEX arguments and private storage
+
+Build a signed APK with package `org.duckdroid.storage`, min SDK 26, target SDK 35,
+no custom Application and `android:extractNativeLibs="true"`. Compile
+[StorageProbe.java](../../tests/fixtures/installed_art/StorageProbe.java) with
+API 35, JDK 21 (`--release 8`) and D8 (`--min-api 26`). Compile
+[storage_probe.c](../../tests/fixtures/installed_art/storage_probe.c) with
+the NDK ARM64 Clang driver for API 26 using `-std=c11 -fPIC -shared -O2
+-Wl,-soname,libstorage_probe.so`. Package the library as
+`lib/arm64-v8a/libstorage_probe.so` and the 15 ASCII bytes `installed-arm64`
+as `assets/identity.txt` without a newline. Align and sign with a local test key.
+Include [Probe.java](Probe.java) in the DEX for the optional bind protocol check.
+
+Use [the bound DEX command](../../../README.md#用模拟安装生成对象和参数) with this APK.
+The Java entry checks the package class loader, absence of an Application,
+directory and UID. It writes the asset into a new private file. The ARM64
+library opens that path again and writes uppercase bytes, which Java reads back.
+The returned string array contains the private path, package, decimal UID,
+`installed-arm64` and `INSTALLED-ARM64`. The file exists only in this installation.
+
+Include all nested `StorageProbe$*.class` files when running D8. The
+[automatic argument example](../../../README.md#自动生成接收者和参数) uses
+`StorageProbe$Reader` and `StorageProbe$Session`. In standalone mode, call
+`toString()Ljava/lang/String;` on `StorageProbe$Ambiguous` and `StorageProbe$Cycle`
+with `--auto`. Expect exit 1 with two constructor candidates and a cyclic
+dependency respectively. An `AssertionError` means a constructor ran in error.
+
+The tab-separated `method-kind` operation takes the same class, member and
+descriptor as `method`. A successful lookup reports `static` or `instance`.
+`object-sources` takes a class name and returns `ok` followed by zero or more
+sorted tab-separated declarations. Each is `<init>` or a supported factory name
+with its descriptor, or the field name `INSTANCE`. Only public input classes
+are eligible for constructor, field or method selection. For Application and
+AppComponentFactory types, including subclasses, the only source is
+`@application` or `@factory` when the session instance is assignable. The
+worker reports `@unavailable` when no such instance exists. It inspects
+declarations without reading static fields or invoking any of the candidates. The CLI checks the entire automatic
+dependency tree before it evaluates any expression.
+
+The [field initialization example](../../../README.md#调用-getter-前初始化字段)
+uses `StorageProbe$PackageState`. Compare `getName` with `--bind --auto`
+and `--bind --init-field`. The first returns null. The second invokes
+`init(Context)` and returns the package name. For `getAmbiguous`, `getConditional`
+and `getForeign`, require a nonzero exit without running either method.
+
+The CLI runs `duckemu_worker --dex-field-flow FILE OWNER NAME DESCRIPTOR`
+in the same isolation configuration as ART, using the staged file. This
+metadata operation returns JSON and runs no input code. The owner is a JNI
+internal name. DEX indexes start at 1, field indexes at 0. A write with
+a nonempty `rejected` reason is still counted when deciding ambiguity.
+The supported getter is a typed `iget` followed by a matching return of the
+same register. Writers must store the sole parameter or a no-argument
+virtual or interface call result on that parameter, then return void.
+A write must address the original receiver register. No direct field
+modification or reflection access to private fields is needed.
+
+For intermediate method results the line protocol accepts `retain-call` and
+`instance-retain-call` with the same arguments as `call` and `instance-call`.
+The ART session exports non-null reference results by identity, including
+strings. Class mirrors still use descriptors. The ordinary call operations
+continue to return strings by value. The receiver must be an instance of the
+requested owner, including for inherited methods.
 
 ### Check an installed application and its ARM64 library
 
@@ -1071,6 +1266,26 @@ probe=(build/tests/05_jni_art --installed-package org.duckdroid.art --context-so
 "${probe[@]}" --art-on-demand -- "${art[@]}" --art-startup-timing --art-attach-only
 "${probe[@]}" --art-on-demand --context-after-load -- "${art[@]}" --art-startup-timing --runtime-loaders
 ~~~
+
+For a separate Android 15 binding check, compile
+[`BindingDefaultsFactory.java`](../../tests/fixtures/installed_art/BindingDefaultsFactory.java)
+with SDK 35 and include all nested classes in a signed, non-system APK. Declare
+`android:appComponentFactory="org.duckdroid.art.BindingDefaultsFactory"` on
+`application` with no per-process overrides. Use a fresh install for each row.
+
+| Target SDK | Application `android:name` | Expected `className` | Selected class |
+| --- | --- | --- | --- |
+| 30 | omitted | null | `android.app.Application` |
+| 30 | `android.app.Application` | declared name | declared name |
+| 35 or 23 | `org.duckdroid.art.BindingDefaultsFactory$Lifecycle` | declared name | declared name |
+
+Run `printf 'context\npackage-context\nquit\n' | "${art[@]}"` with the new record.
+Expect `DUCK_BIND_FACTORY`, `DUCK_BIND_POLICY` with `thread=true vm=true` and
+`DUCK_ART_APPLICATION_ONCREATE_OK`. The custom class also checks both policies
+at attach and onCreate, installs a distinct thread policy around
+`getApplicationInfo` and prints `DUCK_BIND_LIFECYCLE_OK` after verification.
+The fixture compares the policy masks printed by Android 15. It sends no
+network traffic and shares no file URI.
 
 To exercise separate identities, compile the following class into a signed
 fixture with `android:name=".SeparateContextApplication"` and stage it in
@@ -1125,7 +1340,32 @@ in both tests to check the initial limit. This adds one reply from
 the flag, the order of the startup messages and the limit before Application
 creation. These expected values only control assertions.
 
-With `--art-bind-only` the test checks 56 replies, including stable
+For a single-signer installation, use `--check-art --signing-cert` with
+the current signer's public X.509 certificate in binary DER format. Obtain
+it independently from the verified APK. Pass the manifest target SDK and
+use bind mode. For example, given a target SDK of 35 and the worker command
+above, run
+
+~~~sh
+python3 -B code/tools/mcp/apk_install_test.py --check-art --signing-cert "$SIGNER_DER" \
+  --expect-target-sdk 35 "${art[@]}" --art-bind-only
+~~~
+
+This check uses the installed package Context before Application creation.
+It compares every byte of the current signer and tests both package and UID
+overloads with raw certificates, SHA-256 digests, altered inputs, an unknown
+type and unknown identities. The check uses no Probe methods. Allow sufficient
+worker startup time for package verification with `--init-timeout-us`.
+The signing check gives the worker process up to 300 seconds.
+
+Both bind-only checks query the context manager twice and use the ROM's
+`IServiceManager` to look up activity, package and an absent service. They
+check the Android 15 `IPackageManager.getPackageInfo(String, long, int)`
+descriptor, reject the old int-flags descriptor and request `GET_SIGNATURES`
+through the package proxy.
+
+With `--art-bind-only` the default Probe test checks 83 replies, including retained string
+identity, an invalid receiver for an inherited method, stable
 ActivityThread and AppBindData identities, the installed data directory, invalid
 receivers and unavailable fields. It checks the package Context while
 `context` and `getApplicationContext()` remain null. The C++ bind-only check
@@ -1135,21 +1375,22 @@ an SO. The same
 the fixture explicitly requires a non-null Application.
 
 The default protocol test checks the runtime target before Context creation and
-153 replies including the Context's target SDK, object identity, package and
+154 replies including the Context's target SDK, object identity, package and
 storage paths, asset bytes, EOF, DEX calls, call kinds, errors, declaration
 lookups for fields, constructors, non-public methods and array signatures,
 and repeated lookups across more than 16 methods. It verifies that a fresh
 reflected Method for a private target retains its Java access checks.
 Both lifecycle tests compare the thread's Application to the Context handle.
 All three modes compare the install UID to both ApplicationInfo and
-Process.myUid(), verify the Binder identity and check that ActivityThread's
+Process.myUid(), require a null ApplicationInfo.className for the unmodified
+Probe, verify the Binder identity and check that ActivityThread's
 Handler uses the main Looper. They check package cache hits and misses, the paths and
 ApplicationInfo on LoadedApk, and the loader of the Probe class. They also
 query the original package Context twice, release its handle, reject the
 stale handle and obtain a fresh handle for the same session.
 After Application creation, the base ContextImpl must refer back to the
 same Application, ApplicationInfo and class loader.
-With `--runtime-loaders` the test checks 163 replies. It also checks signer counts
+With `--runtime-loaders` the test checks 164 replies. It also checks signer counts
 and completion of `Application.onCreate`. The strict run expects
 `jni_on_load=0x00010006 jni_diagnostics=0 jni_registered=1`. The installed C++ probe
 uses a 240-second initialization budget. It checks immediate startup and
@@ -1543,6 +1784,22 @@ destroyed world returns `NO_INSTANCE`.
 
 #### Framework event timeline
 
+The standalone `duck.py apk` command accepts `--diagnose-exit` with
+`--android-env` and a fresh `--log-dir`. It writes worker events to
+`runtime.tsv` and prints an `exit_diagnostics` object even for guest
+termination. The launcher checks stream continuity and correlates a local
+signal with the worker's termination report. It leaves the trigger unknown.
+If a valid stream ends without the worker result, its state stays
+`incomplete`. The launcher reports the row count and, when available,
+`main_pending` for the initial main thread's last deferred call with no
+matching completion. A corrupt or discontinuous stream is excluded.
+The child summary follows the sender's most recent direct fork across exec
+images until the first stop request, child outcome or sender signal.
+A later exec event during teardown is reported separately as `exec_after_stop`.
+`other_main_reads` counts completed reads by other main-image threads up
+to the group stop. Positive byte totals are grouped by descriptor source.
+No ordering between different threads establishes a data dependency.
+
 With `--android-env`, each prepared world gets a private
 `$ENV_DIR/analysis/art-XXXXXX.tsv` by default. The prepare response and
 ordinary overview include `monitor.directory="analysis"` and `monitor.file`.
@@ -1564,8 +1821,12 @@ and retained after destroy. Use matching server and worker builds.
 Consult `monitor` on a successful run, `error.detail.monitor` on a failed run
 or `dd_case_overview`. Fixed-installation overviews require `include_fault=true`.
 The scope is `framework_events`. The timeline covers the ART worker and
-server checkpoints. Runtime syscalls in the MCP process keep their separate
-`mcp_instance_only` summary. A library may complete without starting ART.
+server checkpoints. For a deployed library, set `library_monitor=true`
+during preparation to include the native instance and its fork and exec
+images under `source=mcp`. This disables implicit child trace files.
+`mcp_images` and `mcp_syscalls` then count images and completed system
+calls across that tree. The separate `mcp_instance_only` summary still
+covers the main instance only. A library may complete without starting ART.
 `deferred` precedes launch, `active` awaits the worker report and `reported`
 means the server received the final counters. `incomplete` covers missing
 counters (including early input errors), invalid receipts and detected write
@@ -1589,6 +1850,7 @@ guest identity. Image 1 is the main executable. An exec can reuse a PID.
 | `session`, `art`, `startup`, `worker` | Context operations, transport, accepted startup markers, guest execution result, host wait status and fault receipt. |
 | `process` | Image creation with parent PID, fork or exec with target PID and image, child status with PID, and thread group stop with exit code or signal. |
 | `thread`, `memory` | Thread transitions carry the creator TID (zero for the main thread of each image) and event ID. A completed timer wait publishes `runnable` before its deferred SVC result. Memory operations carry the byte count when available. |
+| `loader` | Top-level IFUNC resolution. For `ifunc`, value counts committed slots and related gives the plan size. For `ifunc_readback`, value counts matching slots and related gives the number written. |
 | `module`, `library` | Module events and their IDs. Match `soname` and `mapped` by image and ID to compare the ELF name and the mapped SO basename. Virtual modules lack file mappings. Mapping precedes linking and initialization. |
 | `dlopen_request`, `dlopen_stage`, `dlopen_candidate`, `dlopen_needed`, `dlopen` | Guest load requests, stage transitions, search results, dependencies and final outcomes. See [Dynamic load diagnostics](#dynamic-load-diagnostics). |
 | `dlopen_scope`, `dlopen_owner`, `dlopen_link` | Namespace selection, registered candidates and direct links. The value is an image-local namespace ID. |
@@ -1598,10 +1860,50 @@ guest identity. Image 1 is the main executable. An exec can reuse a PID.
 | `app_file` | [Application file I/O](#application-file-io) with a path category, outcome and operation-specific value or errno. |
 | `app_transfer` | Effective byte count requested for a read or write when known. Join with the preceding `app_file` row for the actual result. |
 | `vfs` | Missed lookup reported by the handler. The path prefix selects an area, such as `app_data` or `app_install`. Match the related issue sequence to the system call. The area alone cannot establish ownership or prove a required file is absent. |
+| `svc_pending` | Deferred call before completion. `timed` or `untimed` describes the scheduler deadline at this observation. Match `image` and `related` to a later `svc` row. A missing completion alone cannot prove deadlock. |
 | `svc` | Completed system call name, support level, positive errno or zero, and per-image issue sequence. Host calls and unknown traps have generic names. Pending calls may never publish a completion. |
+| `wait_result` | Signed wait4 result, mode (`poll` or `blocking`) and requested PID in `related` (zero for a nonpositive selector). |
+| `pipe` | Run-local pipe inode in `value` at creation, suspension or completion. Match `source`, `image` and `related` to the issuing call. |
+| `write_result` | Signed pipe write or writev result. Match the corresponding `pipe` row in the same source and image by `related`. |
+| `read_result` | Signed read or pread64 result outside the app path classes. Status identifies the descriptor source when available. Join the issue sequence in `related` with `svc` in the same image. |
 | `svc_option` | Selected ABI classes for socket creation, Unix peers, signal dispositions, memory advice and prctl gaps. Join with the `svc` row on `image` and `related`. |
 | `android_log` | Guest log writer receipt. Operation names the buffer or `discarded`. Status is the priority, `binary` or `unknown`. Value counts accepted payload bytes without the 11-byte header. Join on `image` and `related`. |
 | `signal` | Successful supported local request, signal number and target PID for `kill` or TID for `tkill` and `tgkill`. |
+
+A nonempty top-level IFUNC plan reports `started` and one of `completed`,
+`stopped`, `exited` or `failed`. Resolvers run in order. Each normal return
+writes the address plus its relocation addend before the next call, using
+the remaining scheduling quantum. A stop with no group exit cancels an
+outstanding call. Only committed slots are read back when monitoring is
+enabled. The readback row is omitted for zero writes. `matched` requires
+the whole plan to match and `incomplete` includes partial execution or
+unreadable slots. This checks storage against actual return values. It
+does not independently establish which implementation the resolver should
+select. Nested guest `dlopen` calls have separate diagnostics.
+
+For `process/exec`, `preparing` marks submission of a replacement image.
+`ready` marks the successful transition and `rejected` marks a failed
+candidate that never entered. The old image emits these events with the PID
+and candidate image ID. A pending transition at the time of a signal cannot
+establish why the signal was sent. `process/child_signal` records the sender,
+signal number and target PID only when starting to stop a live direct child.
+A zero-signal probe or an already finished child does not produce this row.
+
+A `wait_result` of zero for a nonblocking wait means no matching child
+status was ready. A positive result identifies a child. Check the outcome
+separately to distinguish a stop from exit or signal termination.
+`read_result` uses negative errno on failure. Classified reads use
+`app_file` with a positive errno on failure. A successful zero-byte
+read alone cannot distinguish EOF from a zero-length request. The read
+source is captured at descriptor lookup before blocking. Pipe, socket,
+event, timer, stdio and directory have distinct classes. Other descriptions
+use the device kind or guest path prefix (`proc`, `sys`, `device`, `system`)
+and fall back to `file`. For entries under `/proc`, a fixed set of common
+leaf names produces subcategories such as `proc_maps` and `proc_status`.
+These classes do not identify the task, original path spelling, data
+contents or the code consuming the bytes. Other proc files remain `proc`.
+Missing descriptions remain `unclassified`. Only
+names classified by the application I/O rules use `app_file`.
 
 A `process` row with operation `wait4` records the raw Linux wait status
 in `value` and the child PID in `related` after the parent receives a status
@@ -2657,7 +2959,9 @@ paths yourself. `org.duckdroid.art.HostAppProcess` takes seven arguments in orde
 3. Credential-encrypted data directory.
 4. Device-encrypted data directory.
 5. ARM64 native-library directory.
-6. Application class name used when the manifest omits one.
+6. Application class fallback for an omitted manifest name. Use
+   `android.app.Application` to preserve null metadata. A different class
+   explicitly overrides the fallback in this manual entry.
 7. `/system/lib64/libduckframeworkjni.so`.
 
 The eighth argument selects `--serve`, `--serve-profile` for startup timing
@@ -2681,7 +2985,19 @@ implements its Parcel contract. Transaction codes come from the selected Android
 cache refer to this endpoint. Package queries use the framework's
 `PackageParser.generatePackageInfo` with the requested low 32-bit flags and the
 staged archive's verified signing details; higher flag bits are explicitly
-unsupported. Queries for another package or user return not-found results.
+unsupported. Package information lookups for another package or user return
+not-found results.
+
+`PackageManager.hasSigningCertificate` delegates raw X.509 and SHA-256
+membership checks to the verified installation's ROM signing details.
+An unknown identity or input type returns false. The ROM checks signing
+history for one signer and rejects individual certificates for multi-signer
+packages. `checkSignatures` compares the resolved signers and returns
+`SIGNATURE_UNKNOWN_PACKAGE` when either identity is unavailable, even when
+two unknown names are equal. This service exposes only one installation.
+Both UID overloads look up the appId in the caller's user as in Android 15
+ComputerEngine. They do not establish that another user has the app installed.
+The name-based signature comparison rejects cross-user requests.
 
 For `getActivityInfo`, the local package service requests `GET_ACTIVITIES`
 from the ROM's PackageParser and matches the exact component name in that

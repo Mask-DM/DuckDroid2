@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdio>
 #include <functional>
+#include <new>
 #include <thread>
 #include <utility>
 
@@ -76,6 +77,36 @@ void onSchedulingBlock(uc_engine *uc, uint64_t, uint32_t, void *user_data)
 	}
 	thread.quantum_expired = true;
 	(void)uc_emu_stop(uc);
+}
+
+// Called under the main thread mutex. A parent stop can reach a replacement
+// image before its next request runs. Only stopGroup supplies an exit status.
+void completeStoppedCall(RuntimeThread &thread, const CallResult &group)
+{
+	if (thread.call_done) return;
+	if (group.exit_code.has_value())
+		thread.call_result = group;
+	else
+		thread.call_error = Error{ ErrorCode::InvalidArgument, "the instance is stopping" };
+	thread.call_done = true;
+}
+
+// A commit runs on the guest's host thread, so an exception must be
+// reported to the waiting caller instead of escaping the thread entry.
+Result<std::optional<GuestVA>> invokeContinuation(const ThreadScheduler::Continuation &commit, uint64_t value)
+{
+	try
+	{
+		return commit(value);
+	}
+	catch (const std::bad_alloc &)
+	{
+		return Error{ ErrorCode::OutOfMemory, "out of memory" };
+	}
+	catch (...)
+	{
+		return Error{ ErrorCode::Internal, "call continuation threw an exception" };
+	}
 }
 
 void beginQuantum(RuntimeThread &thread)
@@ -475,6 +506,20 @@ Result<std::unique_ptr<UnicornEngine::SavedContext> > ThreadScheduler::saveThrea
 	return thread.engine->saveContext();
 }
 
+std::string CallResult::terminationDescription() const
+{
+	if (!termination_signal)
+		return exit_code ? "guest exited with status " + std::to_string(*exit_code) : "guest returned";
+	std::string reason = "guest terminated by signal " + std::to_string(termination_signal);
+	if (guest_signal_source)
+	{
+		const auto &source = *guest_signal_source;
+		reason += " via " + std::string(source.syscallName()) + " from pid=" +
+			std::to_string(source.sender_pid) + " tid=" + std::to_string(source.sender_tid);
+	}
+	return reason;
+}
+
 Result<CallResult> ThreadScheduler::callFunction(GuestVA entry, const std::array<uint64_t, 8> &args,
 	GuestVA stack_pointer, std::shared_ptr<UnicornEngine::SavedContext> resume_context)
 {
@@ -483,9 +528,19 @@ Result<CallResult> ThreadScheduler::callFunction(GuestVA entry, const std::array
 	return callFrame(entry, frame, stack_pointer, std::move(resume_context));
 }
 
-Result<CallResult> ThreadScheduler::callFrame(GuestVA entry, const Arm64Call &frame,
-	GuestVA stack_pointer, std::shared_ptr<UnicornEngine::SavedContext> resume_context)
+Initialization::Time ThreadScheduler::callDeadline(Initialization::Time now) const
 {
+	const auto limit = config_.default_timeout_us == 0 ? Initialization::Time::max() :
+		Initialization::after(now, config_.default_timeout_us);
+	return config_.initialization ? std::min(limit, config_.initialization->deadline()) : limit;
+}
+
+Result<CallResult> ThreadScheduler::callFrame(GuestVA entry, const Arm64Call &frame,
+	GuestVA stack_pointer, std::shared_ptr<UnicornEngine::SavedContext> resume_context,
+	Continuation continuation)
+{
+	if (continuation && resume_context)
+		return Error{ ErrorCode::InvalidArgument, "cannot chain a resumed context" };
 	// Listeners run inside the Unicorn hook of whichever guest thread is
 	// executing. Starting a guest call from one would corrupt that engine's
 	// state (M0 probe 6). delivering() is thread-local, so a listener on the
@@ -534,17 +589,10 @@ Result<CallResult> ThreadScheduler::callFrame(GuestVA entry, const Arm64Call &fr
 
 	const auto &init = config_.initialization;
 	const auto now = Initialization::Clock::now();
-	auto deadline = config_.default_timeout_us == 0 ? Initialization::Time::max() :
-		Initialization::after(now, config_.default_timeout_us);
-	if (init && init->active())
-	{
-		deadline = std::min(deadline, init->deadline());
-		if (now >= deadline)
-		{
-			return init->timeout();
-		}
-	}
+	call_deadline_ = callDeadline(now);
+	if (init && now >= call_deadline_) return init->timeout();
 
+	continuation_ = std::move(continuation);
 	main_->call_active = true;
 	main_->call_done = false;
 	main_->call_error.reset();
@@ -555,17 +603,18 @@ Result<CallResult> ThreadScheduler::callFrame(GuestVA entry, const Arm64Call &fr
 	main_->request.frame = frame;
 	main_->cv.notify_all();
 
-	bool finished = true;
-	if (deadline != Initialization::Time::max())
+	// Each new entry has its own call budget. No renewal can extend the
+	// absolute initialization deadline. A wake at a former deadline is benign.
+	while (!main_->call_done)
 	{
-		finished = main_->cv.wait_until(lock, deadline, [this] { return main_->call_done; });
-	}
-	else
-	{
-		main_->cv.wait(lock, [this] { return main_->call_done; });
+		const auto deadline = call_deadline_;
+		if (deadline == Initialization::Time::max())
+			main_->cv.wait(lock);
+		else if (main_->cv.wait_until(lock, deadline) == std::cv_status::timeout && deadline == call_deadline_)
+			break;
 	}
 
-	if (!finished && !main_->call_done)
+	if (!main_->call_done)
 	{
 		// The call outlived its budget. A guest stopped mid-instruction cannot
 		// be resumed safely, so a timeout is terminal for the instance, like
@@ -575,6 +624,10 @@ Result<CallResult> ThreadScheduler::callFrame(GuestVA entry, const Arm64Call &fr
 			init->beginCleanup(true);
 		}
 		lock.unlock();
+		// Cleanup can publish thread exits before the outer initialization log.
+		if (config_.monitor)
+			config_.monitor->record(config_.monitor_image, config_.pid, main_->tid, "scheduler",
+				"call_timeout", "stop_requested");
 		requestStop();
 		{
 			auto execution = lockExecution();
@@ -584,6 +637,7 @@ Result<CallResult> ThreadScheduler::callFrame(GuestVA entry, const Arm64Call &fr
 		}
 		lock.lock();
 		main_->cv.wait(lock, [this] { return main_->call_done; });
+		continuation_ = {};
 		main_->call_active = false;
 		if (auto error = executionError())
 		{
@@ -596,6 +650,7 @@ Result<CallResult> ThreadScheduler::callFrame(GuestVA entry, const Arm64Call &fr
 		return Error{ ErrorCode::Timeout, "guest call exceeded default_timeout_us" };
 	}
 
+	continuation_ = {};
 	main_->call_active = false;
 
 	// A notification racing the wait deadline must not turn a late return
@@ -1011,6 +1066,7 @@ bool ThreadScheduler::applyPendingCompletion(RuntimeThread &thread, bool resume_
 void ThreadScheduler::hostThreadLoop(RuntimeThread &thread)
 {
 	current_guest_thread = { this, &thread };
+	std::unique_lock<ExecutionMutex> execution;
 	bool first = true;
 	for (;;)
 	{
@@ -1050,7 +1106,8 @@ void ThreadScheduler::hostThreadLoop(RuntimeThread &thread)
 			break;
 		}
 
-		auto execution = acquireExecution(&thread, first);
+		const bool same_turn = execution.owns_lock();
+		if (!same_turn) execution = acquireExecution(&thread, first);
 		first = false;
 		if (stopping_.load(std::memory_order_acquire))
 		{
@@ -1099,13 +1156,14 @@ void ThreadScheduler::hostThreadLoop(RuntimeThread &thread)
 		const uint64_t until = thread.is_main ? config_.return_trap.value() : 0;
 		// The host-call watchdog owns the wall-time deadline. A block budget
 		// releases the single guest CPU even when no syscall is executed.
+		bool continued = false;
+		if (!same_turn) beginQuantum(thread);
 		for (;;)
 		{
 			if (stopping_.load(std::memory_order_acquire))
 			{
 				break;
 			}
-			beginQuantum(thread);
 			const size_t count = debug_ != nullptr ? debug_->nextRunCount() : 0;
 			auto outcome = runSlice(thread, GuestVA{ until }, count);
 
@@ -1118,7 +1176,7 @@ void ThreadScheduler::hostThreadLoop(RuntimeThread &thread)
 			}
 			if (!debug_stop)
 			{
-				handleRunOutcome(thread, outcome);
+				continued = handleRunOutcome(thread, outcome);
 				break;
 			}
 
@@ -1142,7 +1200,12 @@ void ThreadScheduler::hostThreadLoop(RuntimeThread &thread)
 				noteTlsKey(thread, thread.tls_tp);
 			}
 			debug_->serve(thread);
+			beginQuantum(thread);
 		}
+		// A continuation already posted its request, so ready() cannot
+		// sleep with the CPU held. Unrelated calls always rejoin the FIFO.
+		if (continued && !debug_ && !thread.yield_requested &&
+			!thread.quantum_expired && thread.remaining_blocks != 0) continue;
 		execution.unlock();
 		if (thread.yield_requested)
 		{
@@ -1153,10 +1216,11 @@ void ThreadScheduler::hostThreadLoop(RuntimeThread &thread)
 		}
 	}
 
+	if (execution.owns_lock()) execution.unlock();
 	finalizeThread(thread);
 }
 
-void ThreadScheduler::handleRunOutcome(RuntimeThread &thread, const Result<RunOutcome> &outcome)
+bool ThreadScheduler::handleRunOutcome(RuntimeThread &thread, const Result<RunOutcome> &outcome)
 {
 	std::unique_lock<std::mutex> lock(thread.mutex);
 
@@ -1169,7 +1233,7 @@ void ThreadScheduler::handleRunOutcome(RuntimeThread &thread, const Result<RunOu
 	if (!outcome.ok())
 	{
 		fail(outcome.error());
-		return;
+		return false;
 	}
 
 	const RunOutcome &value = outcome.value();
@@ -1188,7 +1252,7 @@ void ThreadScheduler::handleRunOutcome(RuntimeThread &thread, const Result<RunOu
 		if (!value.propagated && value.fault && thread.state == ThreadState::Executing &&
 			!stopping() && deliverFaultSignal(thread, *value.fault))
 		{
-			return;
+			return false;
 		}
 		const auto region = memory_.regionAt(GuestVA{ value.pc });
 		if (region.has_value())
@@ -1204,15 +1268,14 @@ void ThreadScheduler::handleRunOutcome(RuntimeThread &thread, const Result<RunOu
 				thread.tid, static_cast<unsigned long long>(value.pc), uc_strerror(value.err));
 		}
 		fail(Error{ ErrorCode::EmulationFault, std::string("uc_emu_start: ") + uc_strerror(value.err) });
-		return;
+		return false;
 	}
 
 	if (stopping_.load(std::memory_order_acquire))
 	{
 		if (thread.is_main)
 		{
-			thread.call_result = group_result_;
-			thread.call_done = true;
+			completeStoppedCall(thread, group_result_);
 		}
 		else
 		{
@@ -1220,7 +1283,7 @@ void ThreadScheduler::handleRunOutcome(RuntimeThread &thread, const Result<RunOu
 			thread.state = ThreadState::Exited;
 		}
 		thread.cv.notify_all();
-		return;
+		return false;
 	}
 
 	if (thread.returningFromFaultSignal())
@@ -1234,26 +1297,38 @@ void ThreadScheduler::handleRunOutcome(RuntimeThread &thread, const Result<RunOu
 			original.err = static_cast<uc_err>(original.fault->error);
 			lock.unlock();
 			failExecution(thread, restored.error(), &original);
-			return;
+			return false;
 		}
 		auto event = std::move(*thread.fault_signals.front().returning);
 		thread.fault_signals.pop_front();
 		lock.unlock();
 		event.id = clock_.next_id++;
 		events_.publishSvc(event);
-		return;
+		return false;
 	}
 
 	// A handler may have blocked or exited the thread from inside the hook.
 	if (thread.state != ThreadState::Executing)
 	{
+		if (config_.monitor && thread.pending_event)
+		{
+			// A parked syscall may never publish a completion. Correlate it
+			// by the dispatch sequence, without recording argument data.
+			const auto &event = *thread.pending_event;
+			config_.monitor->record(config_.monitor_image, config_.pid, thread.tid, "svc_pending",
+				event.kind == observer::SvcKind::Syscall ? std::string_view(event.name) : svcKindName(event.kind),
+				thread.has_deadline ? "timed" : "untimed", 0, event.seq);
+			if (event.pipe_inode)
+				config_.monitor->record(config_.monitor_image, config_.pid, thread.tid, "pipe",
+					event.name, "pending", event.pipe_inode, event.seq);
+		}
 		if (thread.state == ThreadState::Exited && thread.is_main)
 		{
 			thread.call_result.exit_code = thread.exit_code;
 			thread.call_done = true;
 		}
 		thread.cv.notify_all();
-		return;
+		return false;
 	}
 
 
@@ -1261,7 +1336,7 @@ void ThreadScheduler::handleRunOutcome(RuntimeThread &thread, const Result<RunOu
 	{
 		thread.state = ThreadState::Runnable;
 		thread.yield_requested = true;
-		return;
+		return false;
 	}
 
 	if (thread.is_main)
@@ -1276,27 +1351,57 @@ void ThreadScheduler::handleRunOutcome(RuntimeThread &thread, const Result<RunOu
 				uc_strerror(value.err),
 				thread.tid);
 			fail(Error{ ErrorCode::EmulationFault, message });
-			return;
+			return false;
 		}
 		auto returned = thread.engine->readRegister(thread.request.frame.resultRegister());
 		if (!returned.ok())
 		{
 			fail(returned.error());
-			return;
+			return false;
 		}
 		// A nonlocal exit from a handler can reach the call sentinel
 		// without rt_sigreturn. None of the abandoned frames are live.
 		thread.fault_signals.clear();
-		thread.call_result.return_value = returned.value();
 		thread.state = ThreadState::Idle;
+		if (continuation_)
+		{
+			// Leave the call pending for the watchdog if its budget expired.
+			// Never commit an entry after its deadline or before a real return.
+			if (Initialization::Clock::now() >= call_deadline_) return false;
+			lock.unlock();
+			auto next = invokeContinuation(continuation_, returned.value());
+			lock.lock();
+			const auto now = Initialization::Clock::now();
+			if (now >= call_deadline_) return false;
+			if (!next.ok())
+			{
+				thread.call_error = next.error();
+			}
+			else if (stopping())
+			{
+				completeStoppedCall(thread, group_result_);
+				thread.cv.notify_all();
+				return false;
+			}
+			else if (next.value())
+			{
+				thread.request.entry = *next.value();
+				if (debug_) debug_->armEntry(thread.request.entry.value());
+				thread.request.requested = true;
+				call_deadline_ = callDeadline(now);
+				return true;
+			}
+		}
+		thread.call_result.return_value = returned.value();
 		thread.call_done = true;
 		thread.cv.notify_all();
-		return;
+		return false;
 	}
 
 	// A child has no return trap. An unexplained stop is an execution fault,
 	// retained for the active host call or the next one.
 	fail(Error{ ErrorCode::EmulationFault, "guest stopped outside an exit or blocking syscall" });
+	return false;
 }
 
 void ThreadScheduler::finalizeThread(RuntimeThread &thread)
@@ -1306,10 +1411,9 @@ void ThreadScheduler::finalizeThread(RuntimeThread &thread)
 	if (thread.is_main)
 	{
 		std::lock_guard<std::mutex> lock(thread.mutex);
-		if (stopping_.load(std::memory_order_acquire) && !thread.call_done)
+		if (stopping_.load(std::memory_order_acquire))
 		{
-			thread.call_result = group_result_;
-			thread.call_done = true;
+			completeStoppedCall(thread, group_result_);
 		}
 		thread.cv.notify_all();
 	}
@@ -1730,9 +1834,18 @@ int64_t ThreadScheduler::futexWait(RuntimeThread &thread,
 	}
 
 	thread.pending = std::make_unique<FutexWaitOp>();
+	uint32_t clear_tid = 0;
 	{
 		std::lock_guard<std::mutex> lock(instance_mutex_);
 		wait_queue_[uaddr.value()].push_back(&thread);
+		// A TID alone can also be a lock word. Require the same address
+		// registered for clearing at thread exit, under guest execution ownership.
+		if (config_.monitor && expected && expected != thread.tid)
+		{
+			const auto peer = threads_.find(expected);
+			if (peer != threads_.end() && peer->second->clear_child_tid &&
+				untagAddress(peer->second->clear_child_tid) == uaddr.value()) clear_tid = expected;
+		}
 	}
 	{
 		std::lock_guard<std::mutex> lock(thread.mutex);
@@ -1747,6 +1860,9 @@ int64_t ThreadScheduler::futexWait(RuntimeThread &thread,
 				std::chrono::steady_clock::now() + std::chrono::microseconds(timeout_us);
 		}
 	}
+	if (config_.monitor)
+		config_.monitor->record(config_.monitor_image, config_.pid, thread.tid, "scheduler",
+			"futex_wait", clear_tid ? "clear_tid" : "unmatched", clear_tid);
 	publishThreadEvent(observer::ThreadEventKind::Blocked, thread);
 	return 0;
 }

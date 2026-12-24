@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <bit>
 #include <array>
+#include <charconv>
 #include <cstring>
 #include <unordered_set>
 #include <utility>
@@ -27,6 +28,7 @@ constexpr uint32_t kRecordKindObject = 1;
 constexpr uint32_t kRecordKindMethod = 2;
 constexpr uint32_t kRecordKindField = 3;
 constexpr uint64_t kRecordSize = 16;
+constexpr std::string_view kActivityThread = "android/app/ActivityThread";
 
 bool booleanConstant(std::string_view owner, std::string_view name, std::string_view signature)
 {
@@ -301,10 +303,15 @@ Result<uint64_t> JavaWorld::addDexLoader(std::string path, uint64_t parent)
 	return loaders_.size() - 1;
 }
 
-Result<void> JavaWorld::installSupplement(std::string path, std::function<void()> on_fault)
+Result<void> JavaWorld::installSupplement(std::string path, std::function<void()> on_fault,
+	BootResolver boot, bool installed)
 {
+	if (boot && boot_resolver_)
+		return Error{ ErrorCode::AlreadyExists, "a boot archive resolver is already installed" };
 	auto added = addDexLoader(std::move(path), default_loader_);
 	if (!added.ok()) return added.error();
+	if (boot) boot_resolver_ = std::move(boot);
+	if (!default_loader_ && !installed) standalone_loader_ = added.value();
 	default_loader_ = added.value();
 	on_managed_fault_ = std::move(on_fault);
 	return {};
@@ -434,7 +441,8 @@ Result<void> JavaWorld::installManagedCode(std::shared_ptr<ManagedCodeBackend> b
 	}
 	if (std::any_of(loaders_.begin() + 1, loaders_.end(), [](const Loader &loader) { return loader.object != 0; }) ||
 		std::any_of(classes_.begin(), classes_.end(), [](const ClassRecord &klass) {
-			return klass.source == ClassSource::ApkDex || klass.source == ClassSource::BootApi;
+			return klass.source == ClassSource::ApkDex || klass.source == ClassSource::BootApi ||
+				klass.source == ClassSource::FrameworkDex;
 		}))
 	{
 		return Error{ ErrorCode::AlreadyExists, "cannot switch class sources after importing DEX metadata" };
@@ -443,6 +451,10 @@ Result<void> JavaWorld::installManagedCode(std::shared_ptr<ManagedCodeBackend> b
 	// optional context input even if a dynamic loader is seen first.
 	const bool scoped = backend->contextDexEnabled() || backend->runtimeLoadersEnabled();
 	loaders_.resize(1);
+	boot_resolver_ = {};
+	framework_ = {};
+	core_libart_ = {};
+	framework_fields_.clear();
 	if (scoped)
 	{
 		// LoadedApk supplies the package loader. Learn its concrete type
@@ -722,21 +734,242 @@ uint64_t JavaWorld::findClass(std::string_view descriptor, uint64_t loader) cons
 	}
 }
 
+Result<uint32_t> JavaWorld::provideBindSnapshot(std::string_view package, std::string_view log)
+{
+	if (managed_code_ || !isStandaloneDexLoader(default_loader_) || binding_ || findClass(kActivityThread, 0))
+		return Error{ ErrorCode::InvalidArgument, "binding requires a fresh standalone DEX loader" };
+	if (package.empty() || package.find_first_of(" \t\r\n/") != package.npos ||
+		package.find('\0') != package.npos || log.find('\0') != log.npos)
+		return Error{ ErrorCode::InvalidArgument, "invalid binding input" };
+
+	// HostAppProcess checks thread identity, currentPackageName and the absence
+	// of an Application before printing BIND_ONLY_OK. Never combine sessions.
+	const Error invalid{ ErrorCode::InvalidArgument, "incomplete, mixed or inconsistent bind-only log" };
+	const std::string expected(package);
+	enum class Stage { Thread, Bound, Context, BindOnly, Done };
+	auto stage = Stage::Thread;
+	BindSnapshot snapshot;
+	uint32_t uid = 0;
+	bool observed_context = false;
+	bool ambiguous_path = false;
+	while (!log.empty())
+	{
+		const auto end = log.find('\n');
+		auto line = log.substr(0, end);
+		log.remove_prefix(end == log.npos ? log.size() : end + 1);
+		if (line.ends_with('\r')) line.remove_suffix(1);
+		if (line.starts_with("DUCK_ART_ACTIVITY_THREAD_OK"))
+		{
+			constexpr std::string_view head = "DUCK_ART_ACTIVITY_THREAD_OK uid=";
+			if (stage != Stage::Thread || !line.starts_with(head)) return invalid;
+			line.remove_prefix(head.size());
+			const auto parsed = std::from_chars(line.data(), line.data() + line.size(), uid);
+			if (parsed.ec != std::errc{} || uid > INT32_MAX || line.substr(parsed.ptr - line.data()) !=
+				" process=" + expected + " appProcess=" + expected) return invalid;
+			stage = Stage::Bound;
+		}
+		else if (line.starts_with("DUCK_ART_BOUND_APPLICATION_OK"))
+		{
+			if (stage != Stage::Bound || line != "DUCK_ART_BOUND_APPLICATION_OK") return invalid;
+			stage = Stage::Context;
+		}
+		else if (stage == Stage::Context && line.starts_with("DUCK_ART_PM_CALL=notifyDexLoad "))
+		{
+			// Only a single base archive in the initial package loader is identifiable.
+			const auto prefix = "DUCK_ART_PM_CALL=notifyDexLoad package=" + expected + " contexts={";
+			constexpr std::string_view suffix = "=PCL[]} isa=arm64";
+			if (!snapshot.code_path.empty() || !line.starts_with(prefix) || !line.ends_with(suffix) ||
+				line.size() <= prefix.size() + suffix.size())
+			{
+				ambiguous_path = true;
+				continue;
+			}
+			auto path = line.substr(prefix.size(), line.size() - prefix.size() - suffix.size());
+			if (!path.starts_with("/data/app/") || !path.ends_with("/base.apk") ||
+				path.find_first_of(" ,{}[]") != path.npos || path.find("/../") != path.npos ||
+				path.find("/./") != path.npos || path.find("//") != path.npos)
+				ambiguous_path = true;
+			else
+			{
+				const auto parent = path.substr(0, path.size() - std::string_view("/base.apk").size());
+				const auto directory = parent.substr(parent.rfind('/') + 1);
+				if (!directory.starts_with(expected + "-")) ambiguous_path = true;
+				else snapshot.code_path = path;
+			}
+		}
+		else if (line.starts_with("DUCK_ART_CONTEXT_OK"))
+		{
+			const auto head = "DUCK_ART_CONTEXT_OK package=" + expected + " dataDir=/";
+			constexpr std::string_view key = " currentPackage=";
+			const auto split = line.find(' ', head.size());
+			if (stage != Stage::Context || !line.starts_with(head) || split == line.npos ||
+				split == head.size() || !line.substr(split).starts_with(key)) return invalid;
+			snapshot.package = line.substr(split + key.size());
+			if (snapshot.package != package) return invalid;
+			stage = Stage::BindOnly;
+		}
+		else if (line.starts_with("DUCK_ART_BIND_ONLY_OK"))
+		{
+			if (stage != Stage::BindOnly || line != "DUCK_ART_BIND_ONLY_OK") return invalid;
+			stage = Stage::Done;
+		}
+		else if (stage == Stage::Done && line == "DUCK_ART_LIBRARY_INPUT_RETURN context")
+			observed_context = true;
+		else if (line.starts_with("DUCK_ART_APPLICATION_ATTACHED=") ||
+			line.starts_with("DUCK_ART_APPLICATION_ONCREATE_OK")) return invalid;
+	}
+	if (stage != Stage::Done) return invalid;
+	if (!observed_context || ambiguous_path) snapshot.code_path.clear();
+	binding_ = std::move(snapshot);
+	return uid;
+}
+
+bool JavaWorld::isSnapshotReference(uint64_t object) const
+{
+	if (!object || !binding_) return false;
+	const auto *entry = objectRecord(object);
+	return object == binding_->thread || object == binding_->context || (entry && entry->archive_read_only);
+}
+
+Result<void> JavaWorld::bindActivityThread(uint64_t owner)
+{
+	const auto field_id = findField(owner, "sCurrentActivityThread", "Landroid/app/ActivityThread;", true);
+	const auto thread_id = findMethod(owner, "currentActivityThread", "()Landroid/app/ActivityThread;", true);
+	const auto package_id = findMethod(owner, "currentPackageName", "()Ljava/lang/String;", true);
+	auto matches = [&](uint64_t id) {
+		const auto *entry = method(id);
+		return entry && entry->class_object == owner && entry->dex_non_native && !entry->shim && !entry->native_address;
+	};
+	if (!field_id || field(field_id)->class_object != owner || !field(field_id)->declaration_only ||
+		!matches(thread_id) || !matches(package_id))
+		return Error{ ErrorCode::Unsupported, "ROM lacks the recorded ActivityThread binding declarations" };
+
+	// The reference represents only the identity observed at the bind boundary.
+	// Never import a foreign JNI address or give unknown fields default values.
+	auto reference = allocateObjectRecord(owner, 0);
+	if (!reference.ok()) return reference.error();
+	binding_->thread = reference.value();
+	classRecord(owner)->static_values.emplace(field_id, binding_->thread);
+	methods_[method_by_id_.at(thread_id)].shim = [owner, field_id](JavaWorld &world, InvokeContext &) {
+		return world.readStaticField(owner, field_id);
+	};
+	methods_[method_by_id_.at(package_id)].shim = [](JavaWorld &world, InvokeContext &) {
+		return world.boundPackageName();
+	};
+	return {};
+}
+
+Result<uint64_t> JavaWorld::boundPackageName()
+{
+	if (!binding_->package_string)
+	{
+		auto name = newString(binding_->package);
+		if (!name.ok()) return name.error();
+		binding_->package_string = name.value();
+	}
+	return binding_->package_string;
+}
+
+void JavaWorld::provideProcessData(std::unordered_map<std::string, std::string> properties, uint32_t uid)
+{
+	process_data_ = ProcessData{ std::move(properties), uid };
+}
+
+void JavaWorld::bindProcessQuery(std::string_view owner, MethodRecord &entry)
+{
+	if (!entry.is_static || !entry.dex_non_native) return;
+	if (owner == "android/os/SystemProperties" && entry.name == "get" &&
+		entry.signature == "(Ljava/lang/String;)Ljava/lang/String;")
+	{
+		entry.shim = [](JavaWorld &world, InvokeContext &call) -> Result<uint64_t> {
+			if (call.args.size() != 1 || !call.args.front())
+				return Error{ ErrorCode::InvalidArgument, "SystemProperties.get requires a non-null key" };
+			auto key = world.stringUtf8(call.args.front());
+			if (!key.ok()) return key.error();
+			auto &data = *world.process_data_;
+			const auto found = data.properties.find(key.value());
+			if (found != data.properties.end() && !found->second.empty())
+				return world.newString(found->second);
+			// Android 15 native_get(key) passes the same empty String literal as default.
+			if (!data.empty_string)
+			{
+				auto empty = world.newString("");
+				if (!empty.ok()) return empty.error();
+				data.empty_string = empty.value();
+			}
+			return data.empty_string;
+		};
+	}
+	else if (owner == "android/os/Process" && entry.name == "isIsolated" && entry.signature == "()Z")
+	{
+		entry.shim = [](JavaWorld &world, InvokeContext &) -> Result<uint64_t> {
+			// AOSP 15 UserHandle.getAppId and Process.isIsolatedUid. App zygote
+			// IDs (90000..98999) and isolated IDs (99000..99999) are contiguous.
+			const auto app_id = world.process_data_->uid % 100000;
+			return uint64_t{ app_id >= 90000 };
+		};
+	}
+}
+
 Result<void> JavaWorld::importDexMembers(uint64_t owner, const DexClass &definition)
 {
 	for (const auto &method : definition.methods)
 	{
 		auto id = declareMethod(owner, method.name, method.signature, method.is_static, {});
 		if (!id.ok()) return id.error();
-		methods_[method_by_id_.at(id.value())].dex_non_native = !method.is_native;
+		auto &entry = methods_[method_by_id_.at(id.value())];
+		entry.dex_non_native = !method.is_native;
+		if (process_data_ && classRecord(owner)->source == ClassSource::FrameworkDex)
+			bindProcessQuery(descriptorOfClass(owner), entry);
 	}
 	for (const auto &field : definition.fields)
 	{
 		auto id = declareField(owner, field.name, field.signature, field.is_static);
 		if (!id.ok()) return id.error();
-		fields_[field_by_id_.at(id.value())].declaration_only = true;
+		auto &entry = fields_[field_by_id_.at(id.value())];
+		entry.declaration_only = true;
+		entry.writable_dex_string = field.is_static && !field.is_final && !field.is_volatile &&
+			field.signature == "Ljava/lang/String;" && isStandaloneDexLoader(classRecord(owner)->loader);
 	}
+	if (binding_ && classRecord(owner)->source == ClassSource::FrameworkDex &&
+		descriptorOfClass(owner) == kActivityThread)
+		return bindActivityThread(owner);
 	return {};
+}
+
+Result<std::optional<DexClass>> JavaWorld::lookupBootClass(std::string_view name)
+{
+	if (!hasDexDeclarations()) return std::optional<DexClass>{};
+	if (auto api = DexDeclarations::lookupBoot(name)) return api;
+	if (!boot_resolver_) return std::optional<DexClass>{};
+
+	BootArchive *archive;
+	std::string_view relative;
+	if (name.starts_with("android/") || name.starts_with("com/android/internal/"))
+	{
+		archive = &framework_;
+		relative = "system/framework/framework.jar";
+	}
+	else if (name.starts_with("dalvik/system/"))
+	{
+		archive = &core_libart_;
+		relative = "apex/com.android.art/javalib/core-libart.jar";
+	}
+	else return std::optional<DexClass>{};
+
+	// A missing archive is local to its namespace. A malformed one must
+	// propagate its error rather than delegate to the application loader.
+	if (!archive->resolved)
+	{
+		auto path = boot_resolver_(relative);
+		if (!path.ok()) return path.error();
+		if (!path.value().empty()) archive->dex = std::make_unique<DexDeclarations>(std::move(path).value());
+		archive->resolved = true;
+	}
+	if (!archive->dex) return std::optional<DexClass>{};
+	auto prepared = archive->dex->prepareSupplement();
+	if (!prepared.ok()) return prepared.error();
+	return archive->dex->lookup(name);
 }
 
 Result<uint64_t> JavaWorld::resolveClass(std::string_view descriptor)
@@ -807,7 +1040,9 @@ Result<uint64_t> JavaWorld::resolveHierarchy(std::string_view descriptor, uint64
 			}
 			else if (*it == 0)
 			{
-				if (hasDexDeclarations()) definition = DexDeclarations::lookupBoot(current);
+				auto boot = lookupBootClass(current);
+				if (!boot.ok()) return managedError(boot.error());
+				definition = std::move(boot).value();
 			}
 			else
 			{
@@ -856,7 +1091,8 @@ Result<uint64_t> JavaWorld::resolveHierarchy(std::string_view descriptor, uint64
 		}
 		else
 		{
-			source = entry->data.boot_api ? ClassSource::BootApi : ClassSource::ApkDex;
+			source = entry->loader ? ClassSource::ApkDex :
+				entry->data.boot_api ? ClassSource::BootApi : ClassSource::FrameworkDex;
 			auto &klass = classes_.back();
 			klass.is_interface = entry->data.is_interface;
 			klass.interfaces = std::move(entry->data.interfaces);
@@ -997,8 +1233,9 @@ uint64_t JavaWorld::findMethod(uint64_t class_object,
 }
 
 Result<uint64_t> JavaWorld::resolveMethod(uint64_t class_object, std::string_view name,
-	std::string_view signature, bool is_static)
+	std::string_view signature, bool is_static, bool *managed_miss)
 {
+	if (managed_miss) *managed_miss = false;
 	const uint64_t existing = findMethod(class_object, name, signature, is_static);
 	const ClassRecord *klass = classRecord(class_object);
 	MethodSignature parsed;
@@ -1040,19 +1277,16 @@ Result<uint64_t> JavaWorld::resolveMethod(uint64_t class_object, std::string_vie
 	const auto scope = qualifier(class_object);
 	const auto descriptor = managedName(klass->descriptor, scope);
 	auto found = managed_code_->hasMethod(descriptor, name, signature, is_static);
-	if (!found.ok())
-	{
+	if (!found.ok() && found.error().code != ErrorCode::Unsupported)
 		return managedError(found.error());
-	}
-	if (!found.value())
+	if (!found.ok() || !found.value())
 	{
 		if (existing) return existing;
 		// Native declarations may only be imported on ART-owned classes.
-		if (klass->source != ClassSource::Managed)
-		{
-			return uint64_t{ 0 };
-		}
-		return importNativeMethod(*klass, name, signature, is_static);
+		if (klass->source != ClassSource::Managed) return uint64_t{ 0 };
+		auto native = importNativeMethod(*klass, name, signature, is_static);
+		if (managed_miss && found.ok() && native.ok() && !native.value()) *managed_miss = true;
+		return native;
 	}
 
 	auto declared = declareMethod(class_object, name, signature, is_static, {});
@@ -1066,22 +1300,48 @@ Result<uint64_t> JavaWorld::resolveMethod(uint64_t class_object, std::string_vie
 	return declared;
 }
 
-// The ART lookup protocol reports a miss without exporting the throwable.
-// Only a JNI FindClass miss sets a pending exception. Internal probes and
-// parent-loader delegation must stay side-effect free.
-Result<uint64_t> JavaWorld::classLookupException(std::string_view missing, uint32_t tid)
+// Internal resolution and parent-loader probes must stay side-effect free.
+// Only the JNI entry point asks ART to construct the pending throwable.
+Result<uint64_t> JavaWorld::lookupException(std::string_view descriptor, std::string_view message, uint32_t tid)
 {
-	auto type = resolveClass("java/lang/ClassNotFoundException", 0);
+	auto type = resolveClass(descriptor, 0);
 	if (!type.ok()) return type.error();
-	if (!type.value()) return Error{ ErrorCode::NotFound, "ART lacks ClassNotFoundException" };
+	if (!type.value()) return Error{ ErrorCode::NotFound, "ART lacks " + std::string(descriptor) };
+	if (!managed_code_ && standalone_loader_ && descriptor == "java/lang/ClassNotFoundException" &&
+		classRecord(type.value())->source == ClassSource::BootApi)
+	{
+		// The fast class-miss path in ART's ClassLinker carries the binary name.
+		// Model the exception and its message, without synthesizing a Java stack.
+		const auto base = findClass("java/lang/Throwable", 0);
+		if (!base || classRecord(base)->source != ClassSource::BootApi || !isAssignableFrom(base, type.value()))
+			return Error{ ErrorCode::Unsupported, "incomplete class lookup exception hierarchy" };
+		auto detail = findField(base, "detailMessage", "Ljava/lang/String;", false);
+		if (!detail)
+		{
+			auto field = declareField(base, "detailMessage", "Ljava/lang/String;", false);
+			if (!field.ok()) return field.error();
+			detail = field.value();
+			auto getter = declareMethod(base, "getMessage", "()Ljava/lang/String;", false,
+				[detail](JavaWorld &world, InvokeContext &call) {
+					return world.readInstanceField(call.receiver, detail);
+				});
+			if (!getter.ok()) return getter.error();
+		}
+		auto text = newString(message);
+		if (!text.ok()) return text.error();
+		auto object = allocateObjectRecord(type.value(), 0);
+		if (!object.ok()) return object.error();
+		auto written = writeInstanceField(object.value(), detail, text.value());
+		if (!written.ok()) return written.error();
+		return object.value();
+	}
 	auto ctor = resolveMethod(type.value(), "<init>", "(Ljava/lang/String;)V", false);
 	if (!ctor.ok()) return ctor.error();
 	const auto *record = method(ctor.value());
 	if (!record || !record->managed_constructor)
-		return Error{ ErrorCode::NotFound, "ART lacks ClassNotFoundException(String)" };
-	// The wire protocol accepts a String by value. Do not allocate an
-	// unreferenced local String in the JNI arena for each failed lookup.
-	const std::array<ManagedValue, 1> arguments{ utf8ToUtf16(descriptorToClassName(missing)) };
+		return Error{ ErrorCode::NotFound, "ART lacks " + std::string(descriptor) + "(String)" };
+	// Pass the message by value instead of allocating a local String in the JNI arena.
+	const std::array<ManagedValue, 1> arguments{ utf8ToUtf16(message) };
 	InvokeContext call;
 	call.tid = tid;
 	auto object = invokeManaged(*record, call, arguments);
@@ -2297,6 +2557,12 @@ Result<uint64_t> JavaWorld::readManagedField(const FieldRecord &field, std::opti
 	return importManagedValue(std::move(value), field.kind, nullptr, field.signature, qualifier(field.class_object));
 }
 
+Error JavaWorld::unavailableField(const FieldRecord &field)
+{
+	return managedError({ ErrorCode::Unsupported, "DEX field access requires ART: " +
+		std::string(descriptorOfClass(field.class_object)) + "." + field.name + ":" + field.signature });
+}
+
 Result<uint64_t> JavaWorld::readInstanceField(uint64_t object, uint64_t field_id)
 {
 	const FieldRecord *record = field(field_id);
@@ -2309,9 +2575,14 @@ Result<uint64_t> JavaWorld::readInstanceField(uint64_t object, uint64_t field_id
 	{
 		return Error{ ErrorCode::InvalidArgument, "field read on an unknown object" };
 	}
-	if (record->declaration_only)
+	if (target->archive_read_only)
 	{
-		return managedError({ ErrorCode::Unsupported, "DEX field access requires ART: " + record->name });
+		auto it = target->fields.find(field_id);
+		if (it != target->fields.end()) return it->second;
+	}
+	if (record->declaration_only || isSnapshotReference(object))
+	{
+		return unavailableField(*record);
 	}
 	if (record->managed || target->managed_id)
 	{
@@ -2341,9 +2612,9 @@ Result<void> JavaWorld::writeInstanceField(uint64_t object, uint64_t field_id, u
 	{
 		return Error{ ErrorCode::NotFound, "instance field is not declared" };
 	}
-	if (record->declaration_only)
+	if (record->declaration_only || isSnapshotReference(object))
 	{
-		return managedError({ ErrorCode::Unsupported, "DEX field access requires ART: " + record->name });
+		return unavailableField(*record);
 	}
 	ObjectRecord *target = objectRecord(object);
 	if (target == nullptr)
@@ -2358,6 +2629,99 @@ Result<void> JavaWorld::writeInstanceField(uint64_t object, uint64_t field_id, u
 	return {};
 }
 
+void JavaWorld::provideFrameworkField(std::string field, std::string value)
+{
+	framework_fields_.emplace(std::move(field), std::move(value));
+}
+
+Result<uint64_t> JavaWorld::bindDexReaders(std::string_view owner, std::string_view name, std::string_view type)
+{
+	if (managed_code_ || !default_loader_ || !loaders_[default_loader_].dex)
+		return Error{ ErrorCode::InvalidArgument, "a DEX field input requires a standalone DEX source" };
+	auto readers = loaders_[default_loader_].dex->staticObjectReaders(owner, name, type);
+	if (!readers.ok()) return readers.error();
+	auto resolved = resolveClass(owner);
+	if (!resolved.ok()) return resolved.error();
+	const auto klass = resolved.value();
+	if (definingLoader(klass) != default_loader_)
+		return Error{ ErrorCode::InvalidArgument, "DEX field owner is shadowed by another loader" };
+	const auto id = findField(klass, name, type, true);
+	const auto *target = field(id);
+	if (!target || !target->declaration_only || target->class_object != klass)
+		return Error{ ErrorCode::InvalidArgument, "DEX field does not belong to the input class" };
+	if (dex_strings_.contains(id) || classRecord(klass)->static_values.contains(id))
+		return Error{ ErrorCode::AlreadyExists, "duplicate DEX field input" };
+	const auto signature = "()" + std::string(type);
+	std::vector<MethodRecord *> methods;
+	for (const auto &reader : readers.value())
+	{
+		const auto method_id = findMethod(klass, reader, signature, true);
+		auto *entry = method(method_id);
+		if (!entry || entry->class_object != klass || !entry->dex_non_native || entry->shim || entry->native_address)
+			return Error{ ErrorCode::InvalidArgument, "inconsistent DEX field reader" };
+		methods.push_back(&methods_[method_by_id_.at(method_id)]);
+	}
+	// The entire DEX body is a same-class sget-object and return-object.
+	// Both method and field access must observe exactly the same object.
+	for (auto *entry : methods)
+		entry->shim = [klass, id](JavaWorld &world, InvokeContext &) { return world.readStaticField(klass, id); };
+	return id;
+}
+
+Result<void> JavaWorld::provideDexString(std::string_view owner, std::string_view name, std::string value)
+{
+	auto id = bindDexReaders(owner, name, "Ljava/lang/String;");
+	if (!id.ok()) return id.error();
+	dex_strings_.emplace(id.value(), std::move(value));
+	return {};
+}
+
+Result<void> JavaWorld::provideDexContext(std::string_view owner, std::string_view name)
+{
+	if (!isStandaloneDexLoader(default_loader_) || !binding_ || binding_->code_path.empty() || binding_->context)
+		return Error{ ErrorCode::InvalidArgument, "DEX context requires one observed package Context and base path" };
+	auto resolved = resolveClass("android/app/ContextImpl", 0);
+	if (!resolved.ok()) return resolved.error();
+	const auto impl = resolved.value();
+	if (!impl || classRecord(impl)->source != ClassSource::FrameworkDex ||
+		!isAssignableFrom(findClass("android/content/Context", 0), impl))
+		return Error{ ErrorCode::Unsupported, "package Context requires ROM ContextImpl" };
+	const auto getter = findMethod(impl, "getPackageCodePath", "()Ljava/lang/String;", false);
+	const auto *entry = method(getter);
+	if (!entry || entry->class_object != impl || !entry->dex_non_native || entry->shim || entry->native_address)
+		return Error{ ErrorCode::Unsupported, "ROM lacks ContextImpl.getPackageCodePath" };
+
+	const auto package_id = findMethod(impl, "getPackageName", "()Ljava/lang/String;", false);
+	const auto *package = method(package_id);
+	if (!package || package->class_object != impl || !package->dex_non_native || package->shim || package->native_address)
+		return Error{ ErrorCode::Unsupported, "ROM lacks ContextImpl.getPackageName" };
+
+	auto id = bindDexReaders(owner, name, "Landroid/content/Context;");
+	if (!id.ok()) return id.error();
+	auto reference = allocateObjectRecord(impl, 0);
+	if (!reference.ok()) return reference.error();
+	binding_->context = reference.value();
+	classRecord(field(id.value())->class_object)->static_values.emplace(id.value(), binding_->context);
+	methods_[method_by_id_.at(package_id)].shim = [](JavaWorld &world, InvokeContext &call) -> Result<uint64_t> {
+		if (call.receiver != world.binding_->context)
+			return Error{ ErrorCode::InvalidArgument, "receiver is outside the recorded package binding" };
+		return world.boundPackageName();
+	};
+	methods_[method_by_id_.at(getter)].shim = [](JavaWorld &world, InvokeContext &call) -> Result<uint64_t> {
+		auto &snapshot = *world.binding_;
+		if (call.receiver != snapshot.context)
+			return Error{ ErrorCode::InvalidArgument, "receiver is outside the recorded package binding" };
+		if (!snapshot.path_string)
+		{
+			auto path = world.newString(snapshot.code_path);
+			if (!path.ok()) return path.error();
+			snapshot.path_string = path.value();
+		}
+		return snapshot.path_string;
+	};
+	return {};
+}
+
 Result<uint64_t> JavaWorld::readStaticField(uint64_t, uint64_t field_id)
 {
 	const FieldRecord *record = field(field_id);
@@ -2365,14 +2729,48 @@ Result<uint64_t> JavaWorld::readStaticField(uint64_t, uint64_t field_id)
 	{
 		return Error{ ErrorCode::NotFound, "static field is not declared" };
 	}
-	const ClassRecord *owner = classRecord(record->class_object);
+	ClassRecord *owner = classRecord(record->class_object);
 	if (owner == nullptr)
 	{
 		return Error{ ErrorCode::Internal, "static field owner disappeared" };
 	}
 	if (record->declaration_only)
 	{
-		return managedError({ ErrorCode::Unsupported, "DEX field access requires ART: " + record->name });
+		// A static field must return the same Java object across repeated JNI reads.
+		auto cached = owner->static_values.find(field_id);
+		if (cached != owner->static_values.end()) return cached->second;
+		const auto key = owner->descriptor + "." + record->name + ":" + record->signature;
+		const std::string *input = nullptr;
+		std::optional<std::string> literal;
+		if (owner->source == ClassSource::FrameworkDex)
+		{
+			auto value = framework_fields_.find(key);
+			if (value != framework_fields_.end()) input = &value->second;
+			else if (framework_.dex && owner->descriptor.starts_with("android/") &&
+				record->signature == "Ljava/lang/String;")
+			{
+				auto encoded = framework_.dex->publicStringConstant(owner->descriptor, record->name);
+				if (!encoded.ok()) return managedError(encoded.error());
+				literal = std::move(encoded).value();
+				if (literal) input = &*literal;
+			}
+		}
+		else if (auto value = dex_strings_.find(field_id); value != dex_strings_.end()) input = &value->second;
+		if (!input) return unavailableField(*record);
+		if (record->kind == ValueKind::Int)
+		{
+			const auto &text = *input;
+			int32_t number = 0;
+			auto parsed = std::from_chars(text.data(), text.data() + text.size(), number);
+			if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size())
+				return managedError({ ErrorCode::InvalidArgument, "invalid decimal integer for " + key });
+			return static_cast<uint32_t>(number);
+		}
+		if (record->signature != "Ljava/lang/String;") return unavailableField(*record);
+		auto string = newString(*input);
+		if (!string.ok()) return managedError(string.error());
+		owner->static_values.emplace(field_id, string.value());
+		return string.value();
 	}
 	if (record->managed)
 	{
@@ -2391,7 +2789,12 @@ Result<void> JavaWorld::writeStaticField(uint64_t, uint64_t field_id, uint64_t v
 	}
 	if (record->declaration_only)
 	{
-		return managedError({ ErrorCode::Unsupported, "DEX field access requires ART: " + record->name });
+		// The guest supplies the entire value. An unwritten field remains
+		// unknown, and an explicit null remains a stored value.
+		if (!record->writable_dex_string || dex_strings_.contains(field_id))
+			return unavailableField(*record);
+		if (value && (classOf(value) != string_class_ || !strings_.contains(value)))
+			return managedError({ ErrorCode::InvalidArgument, "expected a String value for " + record->name });
 	}
 	if (record->managed)
 	{
@@ -2698,6 +3101,10 @@ JavaUsage JavaWorld::javaUsage() const
 		}
 		if (loader.dex) usage.dex_files = usage.dex_files.value_or(0) + loader.dex->verifiedFileCount();
 	}
+	for (const auto *archive : { &framework_, &core_libart_ })
+	{
+		if (archive->dex) usage.framework_dex_files += archive->dex->verifiedFileCount();
+	}
 	for (const auto &klass : classes_)
 	{
 		if (!usage.class_loaders.empty()) ++usage.class_loaders[klass.loader].classes;
@@ -2707,6 +3114,7 @@ JavaUsage JavaWorld::javaUsage() const
 		case ClassSource::Managed: ++usage.imported_classes; break;
 		case ClassSource::ApkDex: ++usage.dex_classes; break;
 		case ClassSource::BootApi: ++usage.boot_api_classes; break;
+		case ClassSource::FrameworkDex: ++usage.framework_classes; break;
 		}
 	}
 	if (managed_application_)
@@ -2774,7 +3182,7 @@ Result<void> JavaWorld::registerNative(uint64_t class_object,
 			break;
 		}
 		// ART also checks each superclass for a matching declaration.
-		if (owner->source != ClassSource::ApkDex) break;
+		if (owner->source != ClassSource::ApkDex && owner->source != ClassSource::FrameworkDex) break;
 		owner = classRecord(owner->super_class);
 	}
 	if (record == nullptr && klass->source == ClassSource::Managed)

@@ -51,7 +51,7 @@ $vm = @('-Xmx128m', '-XX:+UseSerialGC', '-XX:ActiveProcessorCount=1', '-Xint')
 $javacVm = @($vm | ForEach-Object { "-J$_" })
 $sysroot = Join-Path $llvm 'sysroot'
 
-Invoke-Tool $javac ($javacVm + @('--release', '8', '-Xlint:all,-options', '-Werror',
+Invoke-Tool $javac ($javacVm + @('--release', '8', '-encoding', 'UTF-8', '-Xlint:all,-options', '-Werror',
     '-classpath', $androidJar, '-d', $classes) + $sources)
 $classFiles = @(Get-ChildItem -LiteralPath $classes -Recurse -Filter '*.class' -File |
     Sort-Object FullName | ForEach-Object FullName)

@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "common/error/result.hpp"
+#include "runtime/jni/dex/aosp_dex.hpp"
 
 namespace duckemu::runtime::jni
 {
@@ -21,7 +22,7 @@ struct DexMethod
 struct DexField
 {
 	std::string name, signature;
-	bool is_static;
+	bool is_static, is_final, is_volatile;
 };
 
 struct DexClass
@@ -49,6 +50,17 @@ class DexDeclarations final
 	[[nodiscard]] static std::optional<DexClass> lookupBoot(std::string_view name);
 	[[nodiscard]] Result<std::optional<DexClass>> lookup(std::string_view name);
 	[[nodiscard]] std::size_t verifiedFileCount() const;
+
+	// Inspect the same first class definition used by lookup(), including raw DEX.
+	[[nodiscard]] Result<DexFieldFlow> fieldFlow(std::string_view owner, std::string_view name,
+		std::string_view signature);
+
+	[[nodiscard]] Result<std::optional<std::string>> publicStringConstant(std::string_view owner,
+		std::string_view name);
+
+	// Public static no-argument methods whose entire body reads and returns the owner's static field.
+	[[nodiscard]] Result<std::vector<std::string>> staticObjectReaders(std::string_view owner,
+		std::string_view field, std::string_view type_name);
 
     private:
 	struct Impl;

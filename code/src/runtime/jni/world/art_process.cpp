@@ -67,8 +67,7 @@ bool validField(std::string_view field)
 
 bool validObjectName(std::string_view name)
 {
-	return validField(name) && name.find_first_of(":.[;") == name.npos &&
-		!name.starts_with('/') && !name.ends_with('/') && name.find("//") == name.npos;
+	return validField(name) && validInternalClassName(name);
 }
 
 bool validClassDescriptor(std::string_view type, uint64_t loader)
@@ -1041,7 +1040,9 @@ class ArtProcess final : public ManagedCodeBackend
 	Result<bool> hasField(std::string_view descriptor, std::string_view name,
 		std::string_view signature, bool is_static) override
 	{
-		return lookupMember({ is_static ? "field" : "instance-field", descriptor, name, signature });
+		auto field = lookupMember({ is_static ? "field" : "instance-field", descriptor, name, signature });
+		if (!field.ok() && field.error().code == ErrorCode::Unsupported) return false;
+		return field;
 	}
 
 	Result<ManagedValue> readField(std::string_view descriptor, std::string_view name,
@@ -1056,6 +1057,17 @@ class ArtProcess final : public ManagedCodeBackend
 	{
 		std::lock_guard lock(mutex_);
 		return decodeValue(request({ "context" }));
+	}
+
+	Result<void> bindLibraryInputs(std::string_view owner, std::string_view context,
+		std::string_view path, std::string_view directory, std::string_view file) override
+	{
+		std::lock_guard lock(mutex_);
+		auto reply = request({ "library-inputs", owner, context, path, directory, file });
+		if (!reply.ok()) return reply.error();
+		if (reply.value() == "missing") return Error{ ErrorCode::NotFound, "library input class not found" };
+		if (reply.value() != "ok") return malformedReply();
+		return {};
 	}
 
 	Result<ManagedValue> packageContext() override
@@ -1131,14 +1143,7 @@ class ArtProcess final : public ManagedCodeBackend
 	{
 		std::lock_guard lock(mutex_);
 		auto reply = request(fields);
-		if (!reply.ok())
-		{
-			if (reply.error().code == ErrorCode::Unsupported)
-			{
-				return false;
-			}
-			return reply.error();
-		}
+		if (!reply.ok()) return reply.error();
 		if (reply.value() == "ok" || reply.value() == "missing")
 		{
 			return reply.value() == "ok";

@@ -12,12 +12,13 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import struct
 import sys
 import tempfile
 import zipfile
 import zlib
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 
@@ -90,6 +91,16 @@ def check_embedded_library(archive, package_file, entry):
     return {"header_offset": entry.header_offset, "size": entry.file_size, "crc32": entry.CRC}
 
 
+def check_elf_header(header, file_size, name):
+    if (len(header) != 64 or header[:7] != b"\x7fELF\x02\x01\x01" or
+            struct.unpack_from("<HHI", header, 16) != (3, ELF_MACHINE_AARCH64, 1)):
+        raise ValueError(f"expected an ARM64 ELF shared object: {name}")
+    phoff, = struct.unpack_from("<Q", header, 32)
+    size, stride, count = struct.unpack_from("<HHH", header, 52)
+    if size != 64 or stride != 56 or not count or phoff < 64 or phoff + count * stride > file_size:
+        raise ValueError(f"invalid program headers: {name}")
+
+
 def check_target(archive, entry, *, asset=False):
     # Check the selected ABI and program header extent before publishing any paths.
     # Dynamic linking and JNI initialization remain the worker's responsibility.
@@ -108,14 +119,8 @@ def check_target(archive, entry, *, asset=False):
         checked.file_size += 1
     with archive.open(checked) as stream:
         header = stream.read(64)
-        if (len(header) != 64 or header[:7] != b"\x7fELF\x02\x01\x01" or
-                struct.unpack_from("<HHI", header, 16) != (3, ELF_MACHINE_AARCH64, 1)):
-            raise ValueError(f"expected an ARM64 ELF shared object: {entry.filename}")
-        phoff, = struct.unpack_from("<Q", header, 32)
-        size, stride, count = struct.unpack_from("<HHH", header, 52)
-        if size != 64 or stride != 56 or not count or phoff < 64 or phoff + count * stride > entry.file_size:
-            raise ValueError(f"invalid program headers: {entry.filename}")
-        # Assets and embedded SOs are never extracted. Consume the selected entry for its CRC.
+        check_elf_header(header, entry.file_size, entry.filename)
+        # Consume the selected entry for its CRC before publishing any paths.
         if asset or entry.compress_type == zipfile.ZIP_STORED:
             length = len(header)
             while chunk := stream.read(65536):
@@ -325,21 +330,27 @@ def application_uid(output, current=None):
 
 
 class InstallationBusy(ValueError):
-    """Another runtime holds the installation during a legacy upgrade."""
+    """Another runtime holds the installation during an update."""
 
 
-def assign_legacy_uid(output, config, *, locked):
+@contextmanager
+def installation_update(output, *, locked):
     # Reopening by ID already holds the installation lease. An APK-path
     # request only learns the ID here and must also exclude an active owner.
     with ExitStack() as stack:
+        fd = os.open(output, os.O_DIRECTORY | os.O_NOFOLLOW)
+        stack.callback(os.close, fd)
         if not locked:
             import fcntl
-            fd = os.open(output, os.O_DIRECTORY | os.O_NOFOLLOW)
-            stack.callback(os.close, fd)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise InstallationBusy("installation is busy") from None
+        yield fd
+
+
+def assign_legacy_uid(output, config, *, locked):
+    with installation_update(output, locked=locked):
         with tempfile.TemporaryDirectory(prefix=".uid-", dir=output) as temp:
             record = Path(temp) / "install.json"
             record.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
@@ -472,8 +483,70 @@ def reuse_install(output, aapt, target, digest):
     return expected
 
 
+def copy_private_asset(output, config, target, relative, *, locked):
+    directory, name = relative.split("/")
+    data = PurePosixPath("data", "data", config["package"])
+    with installation_update(output, locked=locked) as root, ExitStack() as stack:
+        def descend(parent, part):
+            try:
+                fd = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            except NotADirectoryError as error:
+                raise ValueError(f"invalid asset directory: {part}") from error
+            stack.callback(os.close, fd)
+            return fd
+
+        def regular(parent, leaf):
+            try:
+                fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            except OSError as error:
+                raise ValueError(f"cannot open private file: {leaf}") from error
+            stack.callback(os.close, fd)
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError(f"expected a private regular file: {leaf}")
+            return stack.enter_context(os.fdopen(fd, "rb", closefd=False))
+
+        code = descend(root, "code")
+        for part in PurePosixPath(config["source_dir"]).parent.parts[1:]:
+            code = descend(code, part)
+        archive = stack.enter_context(zipfile.ZipFile(regular(code, "base.apk")))
+        try:
+            entry = archive.getinfo(target["apk_member"])
+        except KeyError as error:
+            raise ValueError("selected asset disappeared during staging") from error
+        if (entry.header_offset != target["header_offset"] or entry.file_size != target["size"]
+                or entry.CRC != target["crc32"] or entry.compress_type != target["method"]
+                or entry.compress_size != target["compressed_size"]):
+            raise ValueError("selected asset changed during staging")
+
+        parent = descend(root, "state")
+        for part in data.parts:
+            parent = descend(parent, part)
+        try:
+            os.mkdir(directory, 0o700, dir_fd=parent)
+        except FileExistsError:
+            pass
+        dest = descend(parent, directory)
+        # Publish complete bytes without replacing an existing file, even on a race.
+        with tempfile.TemporaryDirectory(prefix=".asset-", dir=f"/proc/self/fd/{root}") as temp:
+            image = Path(temp) / name
+            extract_entry(archive, entry, image)
+            image.chmod(0o600)
+            try:
+                os.link(image, name, dst_dir_fd=dest)
+            except FileExistsError:
+                existing = regular(dest, name)
+                with image.open("rb") as source:
+                    while chunk := source.read(65536):
+                        if existing.read(len(chunk)) != chunk:
+                            raise ValueError("private copy differs from selected asset")
+                    if existing.read(1):
+                        raise ValueError("private copy differs from selected asset")
+    return guest_path(data / directory / name)
+
+
 def stage_target(apk: Path | None, apps: Path, aapt: str, library: str | None, *,
-                 installation_id=None, scratch=None) -> dict:
+                 installation_id=None, scratch=None, asset_copy=None) -> dict:
     """Stage or reuse one installation under the caller's exclusive apps lease."""
     if (apk is None) == (installation_id is None):
         raise ValueError("provide exactly one of apk or installation_id")
@@ -490,6 +563,12 @@ def stage_target(apk: Path | None, apps: Path, aapt: str, library: str | None, *
         if not asset and (not match or match[1] != ABI):
             raise ValueError(f"expected a library name or exact lib/{ABI}/ or assets/ library member")
         target = {"name": asset[1] if asset else match[2], "apk_member": member}
+    if asset_copy is not None:
+        if target is None or not asset:
+            raise ValueError("asset_copy requires an explicit assets/ library")
+        if (not isinstance(asset_copy, str) or not re.fullmatch(rf"[A-Za-z0-9_.-]{{1,255}}/{LIBRARY_NAME}", asset_copy)
+                or asset_copy.startswith(("./", "../")) or len(asset_copy.split("/")[1]) > 255):
+            raise ValueError("asset_copy must be DIR/libNAME.so")
     if apps.is_symlink() or not apps.is_dir():
         raise ValueError("invalid apps directory")
     digest = installation_id if apk is None else file_digest(apk)
@@ -510,6 +589,9 @@ def stage_target(apk: Path | None, apps: Path, aapt: str, library: str | None, *
     if target is not None and not asset:
         selected = next(item for item in config["native_libraries"] if item["name"] == target["name"])
         target["guest_path"] = selected["guest_path"]
+    if asset_copy is not None:
+        target["private_copy"] = copy_private_asset(output, config, target, asset_copy,
+                                                    locked=installation_id is not None)
     public = ("package", "user", "uid", "abi", "extract_native_libs", "source_dir", "public_source_dir",
               "data_dir", "device_protected_data_dir", "native_library_dir", "files_dir", "cache_dir",
               "code_cache_dir", "no_backup_dir")
@@ -591,6 +673,7 @@ def main():
         source.add_argument("--apk", type=Path)
         source.add_argument("--installation-id")
         parser.add_argument("--library", help="optional native target for this request")
+        parser.add_argument("--asset-copy", metavar="DIR/libNAME.so", help="copy the selected asset under package data")
         parser.add_argument("--scratch", type=Path)
     args = parser.parse_args(sys.argv[1:] if command == "install" else sys.argv[2:])
     try:
@@ -614,7 +697,8 @@ def main():
                     raise ValueError("cannot stage files when reopening an installation")
                 inputs = package_cache_inputs(args.environment)
                 config = stage_target(args.apk, apps, aapt, args.library,
-                                      installation_id=args.installation_id, scratch=args.scratch)
+                                      installation_id=args.installation_id, scratch=args.scratch,
+                                      asset_copy=args.asset_copy)
                 if inputs is not None:
                     if config["reused"]:
                         check_parse_overlays(apps / config["id"] / "state", inputs.deployed_files, config)

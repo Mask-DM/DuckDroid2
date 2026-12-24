@@ -213,6 +213,7 @@ class PipeFile final : public File
     public:
 	PipeFile(std::shared_ptr<PipeBuffer> buffer, bool readable_end);
 	~PipeFile() override;
+	[[nodiscard]] uint64_t inode() const noexcept { return buffer_->inode; }
 	[[nodiscard]] PollState state() const;
 	PipeFile(const PipeFile &) = delete;
 	PipeFile &operator=(const PipeFile &) = delete;

@@ -105,7 +105,11 @@
 
 在 `--android-env` 下，`dd_case_prepare` 必须从 `apk` 和 `installation_id` 中选择一个。显式选择 `entry=attach` 或 `entry=application` 时可省略 `library`，准备阶段仍执行安装校验，响应中的 `installation.target` 为 JSON `null`。显式传入 `library` 时须通过目标成员校验，空字符串和 `null` 均无效。两个应用入口均由 APK 自行加载库，选库不影响原生库布局或搜索路径。
 
-默认入口 `entry=library` 要求传入 `library`。准备时核对安装记录并建立运行实例，保留延迟启动的 Java 后端。`dd_case_run` 在同一运行实例内加载系统 libc 和目标库。首次需要 Java 后端时才启动 ART，使用系统引导类路径和安装 APK 的 DEX。此入口不启动 Application，不导入应用 Context，也不自动升为完整应用入口。`dd_application_context` 返回 `NOT_EXPOSED`。
+默认入口 `entry=library` 要求传入 `library`。准备时核对安装记录并建立运行实例，保留延迟启动的 Java 后端。`dd_case_run` 在同一运行实例内加载系统 libc 和目标库。首次需要 Java 后端时才启动 ART，使用系统引导类路径和安装 APK 的 DEX。仅库入口接受 `library_context`。默认 `none` 使用 DEX 环境，`bind` 在首次启动 ART 时额外绑定安装包，建立 ActivityThread 和包 Context，停在创建 Application 之前。两种模式均不运行 Application 生命周期，也不导入 Application 引用。`dd_application_context` 返回 `NOT_EXPOSED`。
+
+在 `library_context=bind` 下显式指定 `library_inputs` 时，框架在 libc 成功后、加载目标库前向同一 ART 会话发送一次 `library-inputs` 请求。该请求计入 `java_demand`。仅允许在输入类中为尚为空的非 final 静态 Context 或 String 字段提供包 Context、实际库文件路径或父目录。类初始化可能执行应用代码。失败时报告 `step=library_inputs` 并停止，目标库尚未由宿主加载。只有准备阶段显式请求 `asset_copy` 时才复制一个已验证的 assets 成员，副本保留在安装的私有目录内。
+
+安装托管代码后端后，`fork` 子进程可在独立地址空间继续执行原生代码。父进程保留原 ART 会话和引用。子进程及其在 `exec` 前再次创建的子进程没有父进程的对象表，若通过继承的 `JNIEnv` 或 `JavaVM` 调用 JNI，则该次执行以 `Unsupported` 结束。成功 `exec` 创建新运行实例，不继承原来的 ART 连接。使用自定义 Java 环境安装器、已发生本地 JNI 调用且没有托管后端、存在自定义宿主回调等情况仍可能导致 `fork` 失败。
 
 标准库可传裸名或完整的 `lib/arm64-v8a/libexample.so`。库入口和挂接入口接受 `assets/libexample.so` 这样的精确成员路径，限 `assets/` 直接子文件。只读访问已安装的原始 APK。该名称必须唯一，条目须为未加密 ZIP32、无压缩或 Deflate、解压后最多 128 MiB 的 ARM64 ELF 共享库。客体路径为 `<source_dir>!/assets/libexample.so`。选中的 assets 成员仅在本次目标记录中出现，不进入已安装原生库索引或库搜索目录。裸名不会触发 assets 搜索。
 
@@ -155,9 +159,18 @@
 
 `monitor.scope=framework_events`。用 `source` 和 `seq` 标识记录，按 `source=worker`、`image` 和 `related` 将 `svc` 与应用路径及文件操作关联。名称用运行实例内的编号表示。普通 `openat` 成功无法区分新建与打开已有文件，成功的排他创建用 `create_exclusive` 表示。阻塞后尚未完成的调用可能没有记录。MCP 本地系统调用摘要仍为 `mcp_instance_only`。监控 TSV 同步追加，独立于 Java 记录的容量限制，大小没有固定上限。实例销毁后保留文件。
 
+部署单库可在准备时设置 `library_monitor=true`。监控文件中的 `source=mcp` 会包含本地运行实例及其 fork、exec 映像，`source=worker` 仍为独立的 ART 后端。默认关闭。仅监控元数据时不自动生成子进程原始系统调用日志。开启后按以下规则核对管道和等待。
+
+- `pipe` 行的 `value` 是运行实例及派生进程共享的虚拟管道 inode。成功的 `pipe2`、已识别管道的 `read`、`write` 和 `writev` 使用同一编号，跨描述符复制和映像替换保留。不同来源或不同运行之间不能用编号关联。
+- `pipe` 行的 `pending` 表示调用挂起，`complete` 表示已发布结果，可能是错误。按 `source`、`image`、`related` 关联 `svc`、`read_result` 或 `write_result`。这里的 `related` 是映像内的调用发起序号。结果行的 `value` 为返回字节数或负错误码。确认读取长度大于零后才能将返回 0 解读为 EOF。挂起后未见完成行无法推定返回值。
+- `wait_result` 的 `related` 是请求的正 PID，未选定正 PID 时为 0。非阻塞查询返回 0 表示当时没有可报告的匹配状态。回收状态另见 `process/wait4/reaped`，仅在写回状态指针时记录。
+- `mono_us` 是宿主记录事件的单调时间。发布顺序可能不同于调用发起顺序。按管道编号和调用序号核对读写，不能单凭时间间隔判定因果关系。挂起和结果记录均不保存管道载荷。
+
 `thread/created` 的 `value` 为创建线程的 TID。每个进程映像的主线程填 0。用 `process/image` 核对父进程号，用 `process/fork` 核对调用线程和子进程号。定时等待实际阻塞后，若到期使系统调用完成，依次发布 `thread/blocked`、`thread/runnable` 和对应的 `svc` 结果。到期后仍需等待时不发布可运行事件。
 
 启用运行监控后，`scheduler / execution_wait_us` 记录宿主线程在客体调度循环中请求执行锁至取得锁的时间。用 `image`、`pid` 和 `tid` 确认线程。`status=first` 为该线程首次取得执行锁，之后只记录等待至少 100 毫秒的轮次，标为 `slow`。`value` 的单位为微秒，使用宿主单调时钟。计时不含客体系统调用的睡眠、拿锁后的退出回收及客体执行时间。线程可能在取得锁后发现停止请求，因此该记录不能证明客体已执行指令。尚未取得锁的等待没有完成记录。
+
+`scheduler / futex_wait` 记录同一地址空间（world）内已入队的 futex 等待。等待字的值与另一线程的 TID 相同，且等待地址等于该线程登记的退出清零地址时，`status=clear_tid`，`value` 为该线程号。其他情况记作 `unmatched` 和 0。记录不含原始地址或任意等待字。该匹配仅描述入队时的状态。判断何时解除等待需对照同一运行实例内的 `thread` 和 `svc_pending` 记录。调度器顶层调用超时后，在请求各线程停止之前记录 `scheduler / call_timeout / stop_requested`。之后的退出事件不能单独证明线程自然完成。
 
 部署模式的 `dd_java_history(stream="runtime")` 读取当前实例的 `monitor.file`。与 `methods` 一样，`rows` 是 TSV 字符串，`header` 单独返回，`next_offset` 为本流的字节游标或 `null`。`source` 含 `file` 和获取文件快照时的 `bytes`。`runtime`、`calls` 和 `vm` 的 `mono_us` 均使用宿主单调时钟，可查找相邻事件。协议传输延迟、缓冲和并发可能影响记录顺序，不能据此断定调用关系。
 
@@ -250,17 +263,66 @@ AOSP `system/core/rootdir/init.rc` 指定 `/data/resource-cache` 权限为 `0771
 
 `--dex-loader PATH` 为 `--init-so` 增加一个明确的宿主文件来源。可以使用单个标准 DEX，也可使用根目录含 `classes.dex` 的 APK、ZIP 或 JAR。普通 JVM `.class` 文件不在解析范围内。参数限一次，与 `--art-worker`、`--installed-art` 互斥。加入前检查常规文件、归档目录和主 DEX，校验失败会在目标初始化之前终止。后续 DEX 按需校验。
 
+独立使用 `--init-so --app PACKAGE --dex-loader DEX --filesystem-root ROM` 且未指定 `--apk-install` 或 ART 时，引导加载器（ID 0）可以从只读根查找系统类声明。已登记的本地类及既有 `java.*` 公开类表保持原有优先级。各来源仅在首次查询相应命名空间时解析。
+
+| 未命中的类名前缀 | 相对只读根的归档路径 |
+|---|---|
+| `android/`、`com/android/internal/` | `system/framework/framework.jar` |
+| `dalvik/system/` | `apex/com.android.art/javalib/core-libart.jar` |
+
+每个归档独立按参数顺序选择首个匹配的只读根，不查询可写层。缺档时继续原有委派。已选文件损坏时报告错误，不改用下一根。宿主按需读取 DEX 的类及成员声明。该路径只覆盖引导类路径的一部分，不执行 Java 代码。
+
+加载器的类型声明与实例数据分开处理。普通独立 DEX 对应的本地对象保持 `java/lang/ClassLoader` 身份。导入子类声明不会改变已有对象的类型，也不提供运行时实例字段值。可以使用 `jni_world_test --boot-root ROM` 配合上述两个归档检查类层级、字段描述符、接收对象类型和两份归档的独立查询。
+
+独立模式查询 `framework.jar` 中 `android/` 公开类的 `public static final String` 字段时，优先使用显式提供的属性值。没有显式输入时，只接受声明类 DEX 静态值数组中对应位置明确编码的字符串。数组省略的项、非字符串项和本类 `<clinit>` 有直接赋值指令的字段均不按常量提供。首次读取后保留同一字段的对象身份，拒绝写入。不会把应用 DEX 中的同名字段作为系统输入，也不执行初始化器或推断间接写入。取得服务名称不代表已有服务实例或查询权限。
+
+独立 SO 的 `--property-file` 还可为 ROM 声明的 `android.os.Build` 只读静态字段提供数据。`PRODUCT`、`DEVICE`、`MANUFACTURER`、`BRAND` 和 `MODEL` 分别使用 `ro.product.name`、`ro.product.device`、`ro.product.manufacturer`、`ro.product.brand` 和 `ro.product.model`。`VERSION.SDK_INT` 使用 `ro.build.version.sdk` 的十进制 32 位有符号整数，`VERSION.RELEASE` 使用 `ro.build.version.release`。同一份文件同时用于 bionic。只有显式非空值生效，字段名、声明类及类型必须匹配。分区属性的选择由数据提供方完成。宿主不把设备配置的默认值补入 Java 字段，不运行类初始化器。未提供值、整数格式错误或尝试写入均会报错。
+
+独立入口使用 `--property-file` 时，ROM 中声明的 `SystemProperties.get(String)` 查询 bionic 使用的属性表，包含设备配置和文件覆盖值。Android 15 对缺失键和空值均返回空字符串。未支持双参数版本。该模式的 `Process.isIsolated()` 按当前客体 UID 对 100000 取余，判断是否位于应用 zygote 隔离段 90000–98999 或隔离进程段 99000–99999。其他进程查询不由此推断。
+
+`--bind-snapshot LOG` 可提供一份来自同一安装和 ROM 的可信 `HostAppProcess` 日志。限普通文件，大小为 1 字节至 1 MiB，支持 LF 和 CRLF，不接受 NUL。必须依次含唯一的 `DUCK_ART_ACTIVITY_THREAD_OK`、`DUCK_ART_BOUND_APPLICATION_OK`、`DUCK_ART_CONTEXT_OK`、`DUCK_ART_BIND_ONLY_OK`。进程、应用进程、包名和当前包均须匹配 `--app`。不接收已记录 Application 附着或创建的日志。调用方须自行核对来源与摘要，格式检查无法鉴别日志真伪。
+
+宿主按安装态入口的规则，将记录的 UID 用作客体 UID 和 GID，不改变宿主凭据。ROM 声明必须匹配。独立运行实例以只读引用表示绑定阶段确认的 `ActivityThread` 身份，`currentActivityThread()` 和 `sCurrentActivityThread` 共用该引用。包名来自 `currentPackage`。不复用其他实例的 JNI 地址。
+
+如需读取包 Context，可另传一次 `--dex-context CLASS FIELD`。绑定期间必须有唯一的同包 `notifyDexLoad` 记录，包含 arm64 初始加载器的单个 `/data/app/.../包名-.../base.apk=PCL[]`，并在绑定完成后有 `DUCK_ART_LIBRARY_INPUT_RETURN context`。调用方负责核验对应的原始 DEX、静态字段和安装路径。宿主校验静态 `android.content.Context` 字段和直接读取方法，同类、指令及访问约束与下文字符串规则相同。只读引用限该包的 `ContextImpl`，支持读取 `getPackageCodePath()` 和 `getPackageName()`。后者与 `currentPackageName()` 共用已记录的包名。代码路径只是一项数据，文件内容仍需按需挂载。该功能不启动 Application，不恢复 Java 堆、Binder 或包管理服务。未记录的实例字段和未实现的方法保留诊断。
+
+独立入口可重复指定 `--dex-string CLASS FIELD VALUE`。`CLASS` 是显式 DEX 中声明字段的类的斜杠内部名。`FIELD` 必须是该类实际声明的静态 `String` 字段。`VALUE` 是调用方提供的字段快照，允许空字符串。调用方应保留输入来源，不要将敏感值放入命令行或日志。每个类和字段组合只允许一次。安装记录与 ART 模式不接受这一参数。
+
+宿主在初始化 SO 之前验证该字段和至少一个直接读取方法。读取方法必须是本类公开、静态、无参数、无同步和异常处理的 `String` 方法，全部指令为 `sget-object` 读取指定字段并以 `return-object` 返回同一寄存器。第一次取值时创建字符串，同一运行实例的字段读取和这些方法共用同一对象。快照只读，不执行类初始化器，不推断字段写入来源或模拟后续写入。其他方法仍需独立实现。设置路径字符串不会自动挂载文件。
+
+独立 DEX 模式可在运行实例内保存客体经 `SetStaticObjectField` 实际写入的静态 `String`。字段必须由独立输入加载器定义，且未标记为 `final` 或 `volatile`。仅接受已有内容的 Java 字符串引用或显式的 `null`。重复赋值替换上一次的值，读取时保留对象身份。未写入且没有显式输入的字段仍报告数据不可用。此操作不执行类初始化器，不修改归档或 DEX，也不生成 Java 方法体。
+
+`--dex-string` 绑定在首次读取前后均保持只读。系统字段、其他 DEX 加载器的字段、安装态和 ART 后端不使用这条写入路径。
+
+Worker 的 `framework_classes` 和 `framework_dex_files` 分别合计两个系统归档引入的类及已校验的不同 DEX 条目。`boot_api_classes` 只统计从 libcore 公开 API 表引入的类。`dex_classes` 和 `dex_files` 只统计基础 APK 与显式 DEX 来源。
+
 [宿主构建](../code/cmake/Aosp15Dex.cmake)从 AOSP 的 `DexFileLoader::OpenCommon` 提取内存加载路径，保留 `dex::Verify` 和校验和检查。编译时省去未使用格式化宏依赖的头文件。ZIP 由 Android 源树的 minizip 读取，按 `classes.dex`、`classes2.dex` 至 `classesN.dex` 查找。重复编号、缺号、加密、未知压缩方式、CRC32 错误或 DEX 校验失败会终止解析。每个条目只接受一个标准 DEX，暂不支持 CompactDex 或多头容器。宿主上限为 1,048,576 个 ZIP 条目、256 个 DEX、每个 DEX 解压后 128 MiB、合计 1 GiB。
 
 每个 DEX 加载器最多保留一份当前 DEX 的字节，已扫描文件保留类描述符哈希。哈希仅用于排除未命中，命中后要重新核对真实 `class_def`。再次读取已释放的文件时重新校验。类型引用不构成定义。框架不会自行搜索拆分 APK、嵌套 JAR 或进程中动态出现的数据。
+
+### 独立包查询
+
+`--verified-archive FILE` 限 Android 15 独立 `--init-so --app PACKAGE --dex-loader DEX`，并要求提供同一安装的 `--bind-snapshot LOG` 和 `--dex-context CLASS FIELD`。CMake 配置时需要 OpenSSL 3 的 Crypto 开发文件。缺少依赖的构建拒绝该参数。准备阶段使用 JDK 17 或更高版本和 Android SDK Build Tools 35.0.0 的 `apksigner.jar`。下例的 `APK` 是原始单包，`FACTS` 指向新的私有文件。只在命令成功后使用输出。
+
+```bash
+java -Xmx128m -cp "$BUILD_TOOLS/lib/apksigner.jar" code/tools/mcp/VerifiedArchive.java "$APK" > "$FACTS"
+```
+
+该助手通过 SDK 的 `ApkVerifier` 在 API 35 下验签，核对签名块中实际的证书字节并读取清单和主 DEX。支持 v2、v3 系列的单个签名者，仅接受无轮换记录、无拆分元数据、根目录单个 `classes.dex`、有普通 `versionCode` 且未指定 `versionCodeMajor` 的包。签名块上限 16 MiB，证书上限 64 KiB。使用了该 SDK 版本的内部读取接口，升级工具需重新核对。准备过程不会执行包内代码。
+
+事实数据文件仅限本地可信助手的原始输出。单行 `DUCK_VERIFIED_APK_V1` 记录包名、版本号、包和主 DEX 的 SHA-256、证书的文件偏移与长度、证书 SHA-256。文件本身没有独立认证。Worker 不重新执行 SDK 验签，使用前要保护输入文件及只读根，避免其他写入方替换文件。Worker 检查包名、文件范围及三项摘要，拒绝被可写层遮挡的基础包。把原始 APK 按绑定记录中的绝对路径挂载在只读根内，将解出的原始主 DEX 用作 `--dex-loader`。不要将事实数据文件放入客体挂载目录。
+
+该选项为绑定的 `ContextImpl.getPackageManager()` 提供只读的归档查询。只支持本包 `getPackageInfo(String, int)` 的 0 和 `GET_SIGNATURES` 两种标志。已提供的字段为 `packageName`、`versionCode` 和 `signatures`。标志为 0 时后者为空引用，使用 `GET_SIGNATURES` 时每次生成独立数组。`Signature.hashCode()` 依照 Android 15 对实际证书编码执行 Java 字节数组散列。其他包、请求标志、字段和方法未提供，均按缺失能力报告。此路径不涉及完整安装状态、系统服务连接或 Java 堆恢复。
 
 ### 对象、类加载器与线程
 
 - 每个运行实例独立编号。`0` 为引导作用域。使用安装记录时，基础 APK 为 `1`，显式补充的来源为 `2`。独立 `--app` 只加一个来源时，该来源为 `1`。初始 `FindClass` 使用选定的最外层加载器，注册方法执行期间使用声明类的加载器，返回时恢复原作用域。线程没有活动 Native 调用上下文时使用实例默认值。
 - `JavaWorld::addDexLoader(path, parent)` 注册独立来源并返回 ID，默认父级为引导作用域。`installSupplement` 将新加载器选为默认值。类名和定义加载器共同决定类身份，继承、接口、数组和成员使用对应的类对象。`loadClass` 查已定义类并向父级委托，`findClass` 只查当前来源。普通引导类的 `Class.getClassLoader()` 返回共享的 `BootClassLoader`，基本类型返回 `null`。未登记的加载器接收者不支持类查找。
-- 本地 `Class.forName(String)` 只解析类型，不执行类初始化。显式来源也不会运行 Java 方法体、构造 DEX 对象或提供字段值。需要这些行为时，应使用配套 ART。宿主模型不推断 ART 内部加载器的 ID。
+- 本地 `Class.forName(String)` 只解析类型，不执行类初始化。显式 DEX 来源不执行通用 Java 方法体或构造应用对象。可用的只读字段限于上文列出的系统常量、属性和显式快照。需要完整的 Java 执行语义时，应使用配套 ART。宿主模型不推断 ART 内部加载器的 ID。
 - `JNIEnv`、局部引用和待处理异常随客体线程隔离。全局引用允许跨线程。嵌套 Native 调用拥有自己的局部引用帧。正常返回时将对象结果提升至调用方，有待处理异常时丢弃返回值。`ThrowNew` 调用对应的异常构造函数，缺实现或构造失败时返回 `JNI_ERR`。`ExceptionDescribe` 记录线程和类型并保留异常，未调用 Java 的 `printStackTrace`。线程退出或分离时释放线程状态。
+- 独立 DEX 加载器的 `FindClass` 对有效的普通类名或对象数组元素类名确认未命中时，记录诊断并在请求线程保留 `ClassNotFoundException`。消息采用点分隔类名，支持 `getMessage()`、检查、获取和清除异常。宿主仅实现这部分异常状态，未生成 Java 堆栈。解析失败不产生此类缺失异常。非引导 DEX 加载器的 `findClass(String)` 也可使用斜杠内部名，限当前来源，仍校验名称结构。
 - 接入 ART 时，`FindClass` 最终未找到普通类或对象数组的元素类，会记录缺类诊断。框架调用 ART 的 `ClassNotFoundException(String)` 构造函数，消息为点分隔的类名。`ExceptionOccurred` 返回局部引用，`ExceptionCheck` 可重复查询，`ExceptionClear` 清除待处理状态。异常的堆栈和原因链不保证与设备上的原始查找异常相同。构造函数自身抛出的异常保留为待处理异常。解析构造函数或桥接调用失败时记录 `lookup-exception-failed`。加载器内部探测、仅有本地声明的环境、格式错误的数组描述符和成员查找不自动构造该异常。清除异常不会撤销严格 JNI 诊断。
+- 对 ART 导入的类，`GetMethodID` 和 `GetStaticMethodID` 在方法名非空、描述符有效、普通方法与 Native 声明查询都明确未命中时返回 0，并通过当前 ART 会话构造 `NoSuchMethodError(String)`。JNI 保留线程已有的待处理异常。内部 `resolveMethod` 探测、后端返回 `unsupported`、传输失败和本地声明缺失均不会触发这项异常构造。诊断仍保留缺失事件。字段查找尚未实现对应的 `NoSuchFieldError`。
 - 字段访问诊断保留已解析的名称、签名和操作。查找时区分空类、错误引用和未声明字段。读写时先检查字段 ID，再检查接收者、静态属性、值类型和声明类。可用 [05_jni_env](../code/tests/integration/05_jni_env.cpp) 核对错误分类和正常读取。
 
 ### ART 对象与异常
@@ -287,7 +349,7 @@ AOSP `system/core/rootdir/init.rc` 指定 `/data/resource-cache` 权限为 `0771
 
 只需要 DEX 方法和 Java 对象时，使用[独立 ART Worker](../code/tools/art/README.md#run-the-arm64-jni-fixture-locally)。`--art-on-demand` 将启动推迟至首个需要后端的请求。此路径需要匹配的 ART 用户态文件和引导类路径，无需模拟安装、解析应用权限或启动 Application。调用依赖应用生命周期、服务或资源时，单独的 DEX 输入无法提供这些数据。
 
-使用 ART 时，`GetMethodID` 和 `GetStaticMethodID` 先查公开方法。公开方法未命中时，Worker 还会检查输入类加载器所定义的当前类自身声明，核对名称、完整 JNI 签名和静态标志。对输入类自身声明的非公开普通 Java 方法，查询仅返回方法 ID，调用由 ART 执行。Worker 为单次调用获取独立的 Method，调用结束或抛出异常后恢复访问标志。该对象不进入公开方法缓存，也不作为反射对象导出。非 private 且非 final 的非公开实例方法要求接收者类型与请求类完全一致，避免分派到未经核对的子类重写。引导类和 Worker 自身的非公开方法不在此范围。构造函数、字段读取和 Java 反射调用保留原有访问检查。Native 方法仍使用独立的声明与注册流程。
+使用 ART 时，`GetMethodID` 和 `GetStaticMethodID` 先查公开方法。公开方法未命中时，Worker 还会检查输入类加载器所定义的当前类自身声明，核对名称、完整 JNI 签名和静态标志。对输入类自身声明的非公开普通 Java 方法，查询仅返回方法 ID，调用由 ART 执行。Worker 为单次调用获取独立的 Method，调用结束或抛出异常后恢复访问标志。该对象不进入公开方法缓存，也不作为反射对象导出。非 private 且非 final 的非公开实例方法要求接收者类型与请求类完全一致，避免分派到未经核对的子类重写。引导类和 Worker 自身的非公开方法不在此范围。构造函数、字段读取和 Java 反射调用保留原有访问检查。应用 Native 方法使用独立的声明与注册流程。仅绑定安装包的会话还支持引导类 `BinderInternal.getContextObject()` 的无参静态调用，由 ROM 返回本进程的服务管理器 Binder。包服务的 `IPackageManager.getPackageInfo(String, long, int)` 按 Android 15 的方法描述符解析，旧的 `int flags` 描述符不会被改写。
 
 JNI 方法 ID 可以由本地对象和同类的 ART 对象共用。JavaWorld 根据本次接收对象的归属选择执行端。ART 返回的普通对象使用原会话中的对象 ID 调用 Java 实例方法。仅复用已确认的方法声明，每次调用都重新取得结果。查询失败、Java 抛出的异常和传输错误按各自路径返回，不读取本地对象的缺省状态。`Object` 的本地身份操作和已登记的类加载器查找保留原有规则。
 
@@ -353,6 +415,8 @@ Worker 在运行实例销毁后、结束状态前向标准错误写入一条 `in
 
 应用启动时，[HostAppProcess](../code/tools/art/host_app/HostAppProcess.java) 解析已安装 APK，在创建应用类加载器和 Context 前将清单中的目标 SDK 传给 ART，通过 `VMRuntime` 回读并核对包管理器的响应。启动参数 `-Xtarget-sdk-version:35` 只用于引导阶段。`--installed-art` 的各入口都要求显式提供的 `ro.build.version.sdk` 等于 35。未指定该属性时使用默认设备值。DEX-only 路径不绑定 Application。
 
+普通安装态应用省略 `android:name` 时，组件工厂和包管理器看到的 `ApplicationInfo.className` 为空。没有进程级覆盖时，`LoadedApk` 在创建实例时选用 `android.app.Application`。创建包 Context 前，启动器用系统的 `StrictMode.initThreadDefaults` 和 `initVmDefaults` 设置策略。包管理器和服务管理器的本地 Binder 事务在返回或抛出异常时恢复调用线程原有的策略。[绑定测试](../code/tests/fixtures/installed_art/BindingDefaultsFactory.java)核对应用类选择、线程策略和虚拟机策略，覆盖目标 SDK 23、30 和 35。
+
 命令行的 [`--installed-art --art-bind-only`](../code/tools/art/README.md#bind-an-installed-package-before-creating-its-application) 在创建包 Context 和初始化 Instrumentation 后提供 Java 会话。它核对当前 ActivityThread、包名和空 Application，使用包加载器解析类。`context` 返回空引用。该入口不调用 `makeApplicationInner`、`attachBaseContext` 和 `onCreate`。创建包加载器仍可能执行清单指定的 AppComponentFactory。与 `--init-so --art-on-demand` 合用时，首次远程请求才触发绑定。没有远程请求时，参数日志只能证明选择了模式，实际完成标志为 `DUCK_ART_BIND_ONLY_OK`。MCP 的 `entry=library` 仍独立加载 DEX。
 
 安装态 ART 的 `package-context` 请求返回绑定时创建的原始 `ContextImpl`。C++ 的 `RuntimeInstance::resolvePackageContext()` 可触发延迟启动，成功时返回当前 JavaWorld 的对象地址。运行实例在回收时保留这个对象，重复查询校验对象身份。启用运行时加载器后还会核对包加载器。所有托管后端都必须实现 `packageContext()`。没有绑定包的会话和仅有安装元数据的实例查询时返回 `NotFound`。后端查询失败时，运行实例返回原始错误并进入故障状态，后续调用返回 `InvalidArgument`。
@@ -380,6 +444,8 @@ APK 内嵌库和显式资产还要匹配同一安装索引中的同一条目。�
 `dlopen` 和 `android_dlopen_ext` 按 Android 15 的 `dlfcn.h` 检查普通标志位，未知位导致空句柄和可由 `dlerror()` 读取的错误。`RTLD_NOLOAD` 仅复用当前调用方可见且已映射的库。磁盘上存在同名文件不会触发新映射或构造函数。成功的 `RTLD_NOLOAD` 与普通打开一样获得一次客体引用。
 
 普通符号和线程局部存储（TLS）重定位使用 ELF 版本表。未指定版本的查找跳过非默认定义，显式 `dlvsym` 未实现。间接函数（IFUNC）的 `R_AARCH64_ABS64` 延迟回写保留重定位加数。映射、依赖查找或重定位失败时撤销本次增加的模块、待执行队列、映射和 TLS 布局，保留已加载依赖。模块图提交后，IFUNC 解析或回写、控制流完整性（CFI）表发布或构造函数执行失败会使运行实例进入故障状态。宿主加载入口保留原错误，客体加载入口以 `EmulationFault` 或 `Timeout` 停止执行。进入客体代码后的外部副作用不在回滚范围内。
+
+`installed_art` 的单库入口保留安装包的库搜索路径，通过 `RuntimeConfig.exec_linker_config` 指定部署中的 `ld.config.txt`。仅在 `execve` 创建新映像时，按解析符号链接后的客体可执行文件路径选择配置段。单独的 `fork` 不切换命名空间。该项为空时沿用原有 `linker_config`。见 [10f_process_signals](../code/tests/integration/10f_process_signals.cpp) 的动态依赖和 `dlopen` 对照。
 
 配置 `RuntimeConfig.linker_config` 时，`$SDK_VER` 默认使用编译目标 API。所选段启用 `enable.target.sdk.version = true` 后，通过客体文件系统读取可执行文件同目录的 `.version`。文件缺失时沿用默认值，内容须为正整数，读取上限为一页。其他读取错误和非法值中止初始化。`$VNDK_VER` 与 `$VNDK_APEX_VER` 取自 `ro.vndk.version`，例如版本 34 对应 `-34` 与 `v34`，缺失、空值和 `current` 对应空后缀。参见 [04d_dlopen](../code/tests/integration/04d_dlopen.cpp)。
 
@@ -438,6 +504,8 @@ APK 内嵌库和显式资产还要匹配同一安装索引中的同一条目。�
 地址回调在指令前执行。回调内不能增删订阅、启动或停止跟踪、递归调用客体函数。`HookContext::requestStop()` 请求暂停后，同一地址的其他订阅仍可收到通知。本次未执行的指令不占用跟踪条数。恢复执行后，只有在指令实际到达且 PC 未被改写时才写入对应的指令记录。这不保证后续发生异常的指令已经提交。
 
 地址回调始终编入后端。逐指令跟踪需要 Capstone 5 和构建选项 `DUCKEMU_ENABLE_TRACE=ON`，与 Worker 的 `--trace` 系统调用记录相互独立。默认构建用 `08_address_hook` 检查订阅行为，开启跟踪后还可运行 `08_insn_trace`、`08_insn_trace_threads` 和 `insn_decode_test`。引擎的回调缓存、停止地址和嵌套调用约定见 [Unicorn ARM64 引擎](../code/third_party/unicorn/README.md)。
+
+[Unicorn 翻译缓存](../code/third_party/unicorn/qemu/accel/tcg/translate-all.c)按宿主内存的重叠范围处理代码失效。虚拟地址请求会先按客体页拆分。传入 `invalidate_host_range` 的宿主范围在同一页内，且所有 RAM 块按客体页对齐时，引擎可复用完整遍历得到的该页映射列表。每个槽最多保存 4 项，超过容量、宿主范围跨页或存在错位映射时遍历全部内存块。新增或移除 RAM 块会清除列表的有效标记。每次请求仍按本次字节范围逐个处理全部重叠映射。
 
 DuckDroid2 对普通内存中的 ARM64 独占访存、原子读改写和有序访存按 16 字节检查边界。访问起点在块内的偏移加上访问总字节数大于 16 时，整条指令在检查页权限和独占状态之前触发 `SIGBUS`（`BUS_ADRALN`）。成对指令按两个寄存器的总宽度计算。普通 `LDR`、`STR` 不受此检查影响。`SVC #0` 清空本地独占状态，因此在 `LDXR` 与 `STXR` 之间执行系统调用会使后续对齐的独占写失败。该行为以已测 ARM64 核心为依据，未改变客体 HWCAP，也未验证多核间的内存顺序。
 
@@ -595,7 +663,7 @@ SVE、SME 和其他扩展上下文未实现。其他原因引起的总线错误�
 - `fchmodat(dirfd, path, mode)` 修改可写沙箱中已存在的目录或单链接普通文件。只允许普通权限位，拒绝特殊权限、沙箱根目录和跨挂载解析。只读层返回 `EROFS`。宿主通过 `openat2` 固定节点，再通过 `/proc/self/fd` 更新权限。打开目录的条目保持快照，已打开的可写层目录通过描述符读取当前模式和变更时间。
 - `flock` 按设备号和 inode 区分文件，锁归属打开文件描述（open file description）。普通文件和目录支持共享锁、排他锁、解锁和转换。非阻塞冲突返回 `EAGAIN`，阻塞冲突交给客体调度器等待并重新竞争。转换会先释放原锁。关闭最后一个引用时释放锁。
 - 同一客体进程树共享锁表。独立运行实例互不影响，宿主进程的文件锁不参与竞争。复制和继承的描述符共享锁，`O_CLOEXEC` 在成功替换镜像时过滤对应描述符。回归覆盖描述符表继承和单线程镜像替换。多线程 `exec` 时旧线程的等待操作仍可能持有引用。
-- `getsockopt` 对未打开的描述符返回 `EBADF`，对已知的非套接字返回 `ENOTSOCK`。两个错误分支均不访问客体选项缓冲区。当前没有套接字后端。
+- `getsockopt` 对未打开的描述符返回 `EBADF`，对已知的非套接字返回 `ENOTSOCK`。两个错误分支均不访问客体选项缓冲区。Unix 套接字支持的选项见[客体 Unix 套接字与 Android 日志](#客体-unix-套接字与-android-日志)。
 
 [10c_vfs_open_description](../code/tests/integration/10c_vfs_open_description.cpp) 检查锁冲突、唤醒和描述符继承。[10e_vfs_dirfd](../code/tests/integration/10e_vfs_dirfd.cpp) 检查权限更新、沙箱边界与描述符探测。
 
@@ -620,6 +688,7 @@ SVE、SME 和其他扩展上下文未实现。其他原因引起的总线错误�
 | `fcntl` `F_SETFL` | `fcntl F_SETFL flags are not tracked for this descriptor kind` | 宿主普通文件、管道、Unix 套接字、Binder、eventfd 和 timerfd 允许修改 `O_NONBLOCK` 与 `O_APPEND`，其他类型未实现更新 |
 | `prctl` 未建模的选项 | `prctl option is accepted but not modelled` | 包括 `PR_GET_NO_NEW_PRIVS`、`PR_GET_SECCOMP`。返回 0 不能说明已模拟相应状态 |
 | `PR_SET_SECCOMP` | `seccomp enforcement is not implemented` | 未实现过滤，返回 `EINVAL` |
+| `getppid`，父进程号为 0 | `there is no parent process: answered 0` | 返回调度器提供的父进程号，仅为 0 时标记降级 |
 | `set_robust_list` | `robust futex list is not modelled` | 注册被接受，线程退出时不按 robust list 唤醒/置位 |
 
 ## 当前 Unsupported（主要家族）
@@ -630,9 +699,12 @@ SVE、SME 和其他扩展上下文未实现。其他原因引起的总线错误�
   `setsockopt`、`shutdown`。
 - **io 变体**　`readv`、`preadv`、`pwritev`、`sendfile`、`splice`、
   `tee`。`pread64`/`pwrite64` 已实现（M10）。
-- **futex 其他操作**：PI、requeue、`*_OP`。
-- **其余 ioctl 请求**：`ioctl(2)` 本身是 Supported（打开的 fd 返回 `ENOTTY`，
-  未知 fd 返回 `EBADF`），但没有任何请求被具体建模。
+- **futex 其他操作**　PI 和 `FUTEX_WAKE_OP`。
+
+## 部分支持的请求
+
+- [futex 移队](../code/src/runtime/svc/handlers/thread_handlers.cpp#L244-L290)支持 `FUTEX_REQUEUE`、`FUTEX_CMP_REQUEUE`。比较不符返回 `EAGAIN`，指定 `FUTEX_CLOCK_REALTIME` 返回 `ENOSYS`。[等待队列](../code/src/runtime/threads/scheduler.cpp#L2075-L2109)以当前调度器内的客体地址为键，不能跨运行实例移队。
+- [ioctl](../code/src/runtime/svc/handlers/fs_handlers.cpp#L1585-L1645) 对未知描述符返回 `EBADF`。Binder 描述符有版本查询、读写及线程退出等专用处理。未识别的 Binder 请求和其余已打开描述符的请求返回 `ENOTTY`。
 
 ## 客体进程的映射、描述符和线程
 
@@ -767,15 +839,11 @@ SVE、SME 和其他扩展上下文未实现。其他原因引起的总线错误�
 `getrlimit` 和 `prlimit64` 还可以查询已配置的固定栈大小。编号超出 ARM64 资源表时返回 `EINVAL`。表内未建模资源默认返回无限大，
 资源限制更新不持久化时标记 `degraded`。
 
-## 已知的"值级近似"（未标 degraded）
+## 由运行实例配置或固定环境决定的返回值
 
-这些不是跳过了效果，而是编造了一个合理值。接入新目标时如果发现输出对不上，
-优先怀疑这一组：
-
-- `getppid()` → 0
-- `sched_getaffinity()` → 单 CPU mask
-- `getcwd()` → `/`
-- `ioctl()` → 对所有普通/合成 fd 都是 `ENOTTY`
+- [`getppid()`](../code/src/runtime/svc/handlers/misc_handlers.cpp#L36-L44) 读取调度器的父进程号，缺少父进程时返回 0 并标记降级。
+- [`sched_getaffinity()`](../code/src/runtime/svc/handlers/misc_handlers.cpp#L223-L252) 根据 `DeviceProfile.cpu_count` 从最低位起构造掩码，接受 PID 0 或当前进程号。未模拟每个线程单独设置的亲和性。
+- [`getcwd()`](../code/src/runtime/svc/handlers/misc_handlers.cpp#L800-L807) 的工作目录固定为 `/`。
 
 ## 线程退出与回收
 

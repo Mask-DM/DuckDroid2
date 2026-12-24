@@ -6,6 +6,8 @@
 
 #include "common/error/result.hpp"
 
+namespace duckemu::runtime::props { class PropertyTable; }
+
 namespace duckemu::runtime::jni
 {
 
@@ -29,6 +31,9 @@ using Installer = Result<void> (*)(JavaWorld &world);
 // Installs the built-in platform packs. Called once when the instance is
 // created, before any module is loaded.
 Result<void> installAll(JavaWorld &world);
+
+// Only caller-supplied properties are available to ROM Build and Build.VERSION fields.
+void installBuildProperties(JavaWorld &world, const props::PropertyTable &input);
 
 // Platform packs. Every Java (java.* / javax.*) method a target may call
 // belongs here, never in external projects: a target pack only declares

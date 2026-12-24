@@ -17,8 +17,6 @@
 #include <unistd.h>
 #include <unzip.h>
 
-#include "runtime/jni/dex/aosp_dex.hpp"
-
 namespace duckemu::runtime::jni
 {
 namespace
@@ -316,11 +314,47 @@ Result<std::optional<DexClass>> DexDeclarations::lookup(std::string_view name)
 			[&](std::string_view method, std::string_view signature, bool is_static, bool is_native) {
 				found.methods.push_back({ std::string(method), std::string(signature), is_static, is_native });
 			},
-			[&](std::string_view field, std::string_view type, bool is_static) {
-				found.fields.push_back({ std::string(field), std::string(type), is_static });
+			[&](std::string_view field, std::string_view type, bool is_static, bool is_final, bool is_volatile) {
+				found.fields.push_back({ std::string(field), std::string(type), is_static, is_final, is_volatile });
 			});
 		if (defined) return std::optional{ std::move(found) };
 	}
 	return std::optional<DexClass>{};
+}
+
+Result<DexFieldFlow> DexDeclarations::fieldFlow(std::string_view owner, std::string_view name,
+	std::string_view signature)
+{
+	if (auto prepared = prepareSupplement(); !prepared) return prepared.error();
+	auto found = lookup(owner);
+	if (!found) return found.error();
+	if (!found.value()) return Error{ ErrorCode::NotFound, "input DEX class not found" };
+	std::string error;
+	auto flow = impl_->dex->fieldFlow("L" + std::string(owner) + ";", name, signature, error);
+	if (!flow) return Error{ ErrorCode::Unsupported, std::move(error) };
+	flow->dex_index = impl_->current;
+	return std::move(*flow);
+}
+
+Result<std::optional<std::string>> DexDeclarations::publicStringConstant(std::string_view owner,
+	std::string_view name)
+{
+	if (auto prepared = prepareSupplement(); !prepared) return prepared.error();
+	auto found = lookup(owner);
+	if (!found.ok()) return found.error();
+	if (!found.value()) return std::optional<std::string>{};
+	return impl_->dex->publicStringConstant("L" + std::string(owner) + ";", name);
+}
+
+Result<std::vector<std::string>> DexDeclarations::staticObjectReaders(std::string_view owner, std::string_view field, std::string_view type_name)
+{
+	if (auto prepared = prepareSupplement(); !prepared) return prepared.error();
+	auto found = lookup(owner);
+	if (!found) return found.error();
+	if (!found.value()) return Error{ ErrorCode::NotFound, "input DEX class not found" };
+	std::string error;
+	auto readers = impl_->dex->staticObjectReaders("L" + std::string(owner) + ";", field, type_name, error);
+	if (!readers) return Error{ ErrorCode::Unsupported, std::move(error) };
+	return std::move(*readers);
 }
 } // namespace duckemu::runtime::jni

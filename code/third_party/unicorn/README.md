@@ -94,4 +94,4 @@ cmake --build build -j1 --target unicorn_arm64_test unicorn_spike runtime_memory
 ctest --test-dir build -R '^(unicorn_arm64_test|m0_probes|runtime_memory_test|mapping_transaction_test|08_address_hook)$' --output-on-failure
 ```
 
-修改接口时同步检查 [C++ 调用约定](../../cmake/unicorn_api.cpp) 和 [ARM64 回归](tests/unit/test_arm64.c)。运行时改动还需执行[项目验收](../../../docs/里程碑.md)。在没有 Git 元数据的源码目录中也应能编译，缺少必要文件时配置必须失败。
+修改接口时同步检查 [C++ 调用约定](../../cmake/unicorn_api.cpp) 和 [ARM64 回归](tests/unit/test_arm64.c)。运行时改动还需执行[项目验收](../../../README.md#测试)。在没有 Git 元数据的源码目录中也应能编译，缺少必要文件时配置必须失败。

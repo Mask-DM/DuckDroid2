@@ -6,6 +6,7 @@
 //   --supervisor    the pool/scheduler. It owns N instance processes and a
 //                   frame channel to the System (fd inherited from the parent).
 //   --init-so       initialize a library in one runtime without a target plugin.
+//   --dex-field-flow  inspect a direct instance getter without starting ART.
 //   --export-art-properties  serialize the same bionic property areas for host ART.
 //   --exec          start a guest executable from the mounted filesystem.
 //   --installed-art run the Application on Android 15 and serve ART requests,
@@ -16,6 +17,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cctype>
 #include <charconv>
 #include <cstdint>
 #include <cstdio>
@@ -28,9 +30,12 @@
 #include <sys/socket.h>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 #if defined(__GLIBC__)
@@ -42,6 +47,8 @@
 #include "common/application_uid.hpp"
 #include "common/arm64_store.hpp"
 #include "common/log/logger.hpp"
+#include "runtime/jni/dex/dex_declarations.hpp"
+#include "runtime/jni/jni_types.hpp"
 #include "runtime/jni/world/art_process.hpp"
 #include "runtime/observer/trace/svc_trace.hpp"
 #include "runtime/props/property_image.hpp"
@@ -78,6 +85,9 @@ void Usage()
 		"                      [--store-commit-block N] [--exclusive-monitor a510|a710]\n"
 		"                      [--wall-time-ns N] [--monotonic-time-ns N]\n"
 		"   or: duckemu_worker --init-so [--app PACKAGE | --apk-install INSTALL_JSON] [--dex-loader PATH]\n"
+		"                      [--bind-snapshot LOG [--dex-context CLASS FIELD [--verified-archive FILE]]]\n"
+		"                      [--dex-string CLASS FIELD VALUE]...\n"
+		"                      (standalone --app with --dex-loader only, FILE is an Android SDK APK verification record)\n"
 		"                      --library PATH_OR_NAME [--rom-libc PATH] [--strict-jni]\n"
 		"                      [--art-on-demand] [--init-timeout-us N] [--mmap-immutable-roots] [--low-memory]\n"
 		"                      [--store-commit-block N] [--exclusive-monitor a510|a710]\n"
@@ -89,6 +99,7 @@ void Usage()
 		"                      --filesystem-root DIR ... --linker-config FILE --property-file FILE\n"
 		"                      [--init-so --library PATH_OR_NAME --rom-libc PATH [--art-on-demand] [--art-dex-only]]\n"
 		"                      [--art-bind-only] (stop before Application creation)\n"
+		"                      [--art-dex-application attach|create] (standalone DEX session)\n"
 		"                      [--art-startup-timing] [--runtime-loaders] (Application mode only)\n"
 		"                      [--low-memory] [--mmap-immutable-roots] [--init-timeout-us N]\n"
 		"                      [--store-commit-block N] [--exclusive-monitor a510|a710]\n"
@@ -102,6 +113,36 @@ void Usage()
 		"                      [--apk-install FILE]\n"
 		"                      [--init-timeout-us N] [--trace FILE]\n"
 		"                      [-- PROGRAM_ARG ...]\n");
+}
+
+int InspectField(const char *path, const char *owner, const char *name, const char *signature)
+{
+	duckemu::runtime::jni::DexDeclarations dex(path);
+	auto result = dex.fieldFlow(owner, name, signature);
+	if (!result)
+	{
+		std::fprintf(stderr, "worker: %s\n", result.error().message.c_str());
+		return 1;
+	}
+	const auto &flow = result.value();
+	auto writers = nlohmann::json::array();
+	for (const auto &site : flow.writes)
+	{
+		writers.push_back({ { "name", site.name }, { "signature", site.signature },
+			{ "pc", site.pc }, { "source", site.source }, { "rejected", site.rejected } });
+	}
+	const nlohmann::json report = { { "dex_index", flow.dex_index }, { "field_index", flow.field_index },
+		{ "field", flow.field }, { "type", flow.type }, { "writes", std::move(writers) } };
+	try
+	{
+		std::puts(report.dump().c_str());
+	}
+	catch (const nlohmann::json::type_error &)
+	{
+		std::fprintf(stderr, "worker: field metadata requires UTF-8 names\n");
+		return 1;
+	}
+	return 0;
 }
 
 // This command prepares host ART without starting an engine or loading any guest code.
@@ -168,6 +209,18 @@ bool TakeValue(int argc, char **argv, int *index, const char *name, std::string 
 	return true;
 }
 
+bool ValidDexFieldTarget(std::string_view owner, std::string_view field)
+{
+	// DEX 040 permits spaces in simple names. The verified DEX determines
+	// whether the named field exists and has the required type.
+	const auto simple = [](unsigned char c) {
+		return std::isalnum(c) || c == '_' || c == '$' || c == '-' || c == ' ' || c >= 0x80;
+	};
+	return duckemu::runtime::jni::validInternalClassName(owner) &&
+		std::all_of(owner.begin(), owner.end(), [simple](unsigned char c) { return c == '/' || simple(c); }) &&
+		!field.empty() && std::all_of(field.begin(), field.end(), simple);
+}
+
 bool ParseU64(const std::string &text, uint64_t *out)
 {
 	// Unsigned decimal options must not wrap negative arguments into range.
@@ -215,12 +268,17 @@ struct Arguments
 	std::string apk_install;
 	std::optional<uint32_t> app_uid;
 	std::string dex_loader_path;
+	std::optional<std::string> bind_snapshot_path;
+	std::optional<std::pair<std::string, std::string>> dex_context;
+	std::optional<std::string> verified_archive_path;
+	std::map<std::pair<std::string, std::string>, std::string> dex_strings;
 	std::string installed_art;
 	std::string permission_export;
 	std::string package_cache;
 	bool art_startup_timing = false;
 	bool art_attach_only = false;
 	bool art_bind_only = false;
+	std::string art_dex_application;
 	std::string art_method_trace;
 	bool runtime_loaders = false;
 	bool art_dex_only = false;
@@ -475,6 +533,57 @@ bool ParseArguments(int argc, char **argv, Arguments *arguments)
 				return false;
 			}
 		}
+		else if (argument == "--bind-snapshot" || argument == "--verified-archive")
+		{
+			const bool archive = argument == "--verified-archive";
+			auto &path = archive ? arguments->verified_archive_path : arguments->bind_snapshot_path;
+			if (path || !TakeValue(argc, argv, &index, argument.c_str(), &value) || value.empty())
+			{
+				std::fprintf(stderr, "worker: specify %s once with a nonempty %s path\n",
+					argument.c_str(), archive ? "metadata file" : "log");
+				return false;
+			}
+			path = std::move(value);
+		}
+		else if (argument == "--dex-string" || argument == "--dex-context")
+		{
+			const bool context = argument == "--dex-context";
+			const char *option = context ? "--dex-context" : "--dex-string";
+			std::pair<std::string, std::string> target;
+			if (!TakeValue(argc, argv, &index, option, &target.first) ||
+				!TakeValue(argc, argv, &index, option, &target.second) ||
+				(!context && !TakeValue(argc, argv, &index, option, &value)))
+				return false;
+			if (!ValidDexFieldTarget(target.first, target.second))
+			{
+				std::fprintf(stderr, "worker: %s needs an internal class name and field name\n", option);
+				return false;
+			}
+			if (context)
+			{
+				if (arguments->dex_context)
+				{
+					std::fprintf(stderr, "worker: specify --dex-context once\n");
+					return false;
+				}
+				arguments->dex_context = std::move(target);
+			}
+			else if (!arguments->dex_strings.emplace(std::move(target), std::move(value)).second)
+			{
+				std::fprintf(stderr, "worker: duplicate --dex-string for the same class and field\n");
+				return false;
+			}
+		}
+		else if (argument == "--art-dex-application")
+		{
+			if (!arguments->art_dex_application.empty() ||
+				!TakeValue(argc, argv, &index, "--art-dex-application", &arguments->art_dex_application) ||
+				(arguments->art_dex_application != "attach" && arguments->art_dex_application != "create"))
+			{
+				std::fprintf(stderr, "worker: --art-dex-application requires one stage (attach or create)\n");
+				return false;
+			}
+		}
 		else if (argument == "--art-bind-only")
 		{
 			if (arguments->art_bind_only)
@@ -693,6 +802,23 @@ bool Validate(const Arguments &arguments)
 		std::fprintf(stderr, "worker: --dex-loader requires --init-so without ART\n");
 		return false;
 	}
+	if (arguments.verified_archive_path && !arguments.dex_context)
+	{
+		std::fprintf(stderr, "worker: --verified-archive requires --dex-context\n");
+		return false;
+	}
+	if (arguments.dex_context && !arguments.bind_snapshot_path)
+	{
+		std::fprintf(stderr, "worker: --dex-context requires --bind-snapshot\n");
+		return false;
+	}
+	if ((arguments.bind_snapshot_path || !arguments.dex_strings.empty()) &&
+		(arguments.dex_loader_path.empty() || arguments.app.empty() || !arguments.apk_install.empty()))
+	{
+		std::fprintf(stderr, "worker: %s requires --init-so --app --dex-loader without --apk-install\n",
+			arguments.bind_snapshot_path ? "--bind-snapshot" : "--dex-string");
+		return false;
+	}
 	// The MCP parent can own the native SO and launch only the DEX backend.
 	// Its private report socket is validated below like the Application worker's.
 	if (arguments.art_dex_only && (!installed || (!arguments.init_so_mode && arguments.art_report_fd < 0)))
@@ -700,11 +826,20 @@ bool Validate(const Arguments &arguments)
 		std::fprintf(stderr, "worker: --art-dex-only requires --installed-art and --init-so or the internal ART channel\n");
 		return false;
 	}
+	if (!arguments.art_dex_application.empty() && (!installed || arguments.init_so_mode ||
+		arguments.art_dex_only || arguments.art_bind_only || arguments.art_attach_only ||
+		arguments.art_startup_timing || arguments.runtime_loaders || arguments.art_report_fd >= 0 ||
+		!arguments.package_cache.empty()))
+	{
+		std::fprintf(stderr, "worker: --art-dex-application requires standalone --installed-art without other ART modes\n");
+		return false;
+	}
+	// The on-demand library peer uses the ordinary handshake even with an error-report FD.
 	if (arguments.art_bind_only && (!installed || arguments.art_dex_only || arguments.art_attach_only ||
-		arguments.art_startup_timing || arguments.runtime_loaders || arguments.art_report_fd >= 0))
+		arguments.art_startup_timing || arguments.runtime_loaders || !arguments.package_cache.empty()))
 	{
 		std::fprintf(stderr, "worker: --art-bind-only requires --installed-art without DEX-only, Application "
-			"options or the internal ART channel\n");
+			"options or package cache\n");
 		return false;
 	}
 	if (arguments.runtime_loaders && (!installed || arguments.art_dex_only))
@@ -1013,7 +1148,11 @@ bool ConfigureFrameworkArt(Arguments &args, const duckemu::runtime::jni::ApkInst
 		program.insert(program.end(), { "org.duckdroid.art.HostAppProcess", app->source_dir,
 			app->package_name, app->data_dir, app->device_protected_data_dir, app->native_library_dir,
 			"android.app.Application", "/system/lib64/libduckframeworkjni.so" });
-		if (args.art_bind_only)
+		if (!args.art_dex_application.empty())
+		{
+			program.emplace_back("--serve-dex-" + args.art_dex_application);
+		}
+		else if (args.art_bind_only)
 		{
 			program.emplace_back("--serve-bind");
 			std::fprintf(stderr, "worker: installed ART mode=bind-only application_context=unavailable\n");
@@ -1281,6 +1420,10 @@ int RunInstance(const Arguments &arguments)
 	config.app_uid = arguments.app_uid;
 	config.apk_install_context = arguments.apk_context;
 	config.dex_loader_path = arguments.dex_loader_path;
+	config.bind_snapshot_path = arguments.bind_snapshot_path;
+	config.dex_strings = arguments.dex_strings;
+	config.dex_context = arguments.dex_context;
+	config.verified_archive_path = arguments.verified_archive_path;
 	config.apk_libraries = arguments.apk_libraries;
 	config.linker_config = arguments.linker_config;
 	config.mmap_immutable_roots = arguments.mmap_immutable_roots;
@@ -1388,6 +1531,16 @@ int RunSupervisor(const Arguments &arguments)
 int main(int argc, char **argv)
 {
 	duckemu::log::set_level(duckemu::log::Level::Error);
+
+	if (argc > 1 && std::strcmp(argv[1], "--dex-field-flow") == 0)
+	{
+		if (argc != 6 || !*argv[2] || !*argv[3] || !*argv[4] || !*argv[5])
+		{
+			std::fprintf(stderr, "usage: duckemu_worker --dex-field-flow FILE OWNER NAME DESCRIPTOR\n");
+			return 2;
+		}
+		return InspectField(argv[2], argv[3], argv[4], argv[5]);
+	}
 
 	if (argc > 1 && std::strcmp(argv[1], "--export-art-properties") == 0)
 	{

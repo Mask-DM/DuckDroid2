@@ -463,8 +463,9 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
 endif()
 target_compile_definitions(10f_process_signals PRIVATE
   DUCKEMU_BLOB_DIR="${DUCKEMU_BLOB_OUTPUT_DIR}"
+  DUCKEMU_CTOR_DIR="${ctor_dir}"
   DUCKEMU_SO_DIR="${DUCKEMU_SO_RUNTIME_DIR}")
-add_dependencies(10f_process_signals guest_so)
+add_dependencies(10f_process_signals guest_so guest_constructor_args)
 
 # The instruction trace needs capstone; only register its gate when the
 # analysis build is enabled.
@@ -555,7 +556,7 @@ duckemu_add_jni_fixture_test(05_jni_env)
 duckemu_add_jni_fixture_test(05_jni_stub)
 duckemu_add_jni_fixture_test(05_jni_arrays)
 
-foreach(fixture IN ITEMS jni_art_fixture jni_art_context jni_art_construct jni_optional_class init_budget init_budget_aps2)
+foreach(fixture IN ITEMS jni_art_fixture jni_art_context jni_art_peer jni_art_construct jni_optional_class init_budget init_budget_aps2)
   set(fixture_source "${DUCKEMU_SO_SOURCE_DIR}/${fixture}.c")
   set(reloc_flags)
   if(fixture STREQUAL "init_budget")
@@ -600,6 +601,13 @@ add_executable(runtime_clock_test unit/runtime/runtime_clock_test.cpp)
 target_link_libraries(runtime_clock_test PRIVATE duckemu_runtime duckemu_test_support)
 add_test(NAME runtime_clock_test COMMAND runtime_clock_test)
 duckemu_set_warnings(runtime_clock_test)
+
+add_executable(scheduler_call_test unit/runtime/scheduler_call_test.cpp)
+target_link_libraries(scheduler_call_test PRIVATE duckemu_runtime duckemu_test_support)
+target_link_options(scheduler_call_test PRIVATE "LINKER:--wrap=uc_emu_start")
+add_test(NAME scheduler_call_test COMMAND scheduler_call_test)
+set_tests_properties(scheduler_call_test PROPERTIES TIMEOUT 20)
+duckemu_set_warnings(scheduler_call_test)
 
 add_executable(binder_state_test unit/runtime/binder_state_test.cpp)
 target_link_libraries(binder_state_test PRIVATE duckemu_runtime duckemu_test_support)
@@ -750,10 +758,15 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME apk_module
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/../tools/mcp/apk_module_test.py"
       "$<TARGET_FILE:duckemu_mcp>" "${DUCKEMU_SO_RUNTIME_DIR}/liba.so")
+  foreach(tool duck adb/activity adb/art_peer adb/emulator adb/observe adb/compare adb/jni_flow adb/method_trace adb/observation_html trace_viewer/cortex)
+    string(REPLACE "/" "_" test_name "${tool}")
+    add_test(NAME "${test_name}" COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/../tools/${tool}_test.py")
+  endforeach()
   add_test(NAME android_so_initialize
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/../tools/adb/android_so_initialize_test.py")
   add_dependencies(10g_apk_install duckemu_worker jni_optional_class jni_art_construct)
-  add_dependencies(guest_so init_budget)
+  add_dependencies(guest_so init_budget jni_art_peer)
   add_test(NAME initialization_timeout
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/integration/initialization_timeout.py"
       "$<TARGET_FILE:duckemu_worker>" "${DUCKEMU_ROM_BOOTSTRAP}/libc.so"

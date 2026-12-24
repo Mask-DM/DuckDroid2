@@ -1534,6 +1534,101 @@ static void test_arm64_code_alias(void)
     check_arm64_code_alias(4);
 }
 
+static void test_arm64_invalidate_warm_page(void)
+{
+    uc_engine *uc;
+    uc_hook hook;
+    const uint64_t alias = code_start + 0x100000;
+    const uint64_t second = code_start + 0x200000;
+    uint8_t *buffer = calloc(1, 64 * 4096 + 8192);
+    uint64_t x0 = 0;
+    TEST_ASSERT(buffer != NULL);
+    uint8_t *host = buffer + ((-(uintptr_t)buffer) & 4095);
+    uint8_t *other = host + 64 * 4096;
+
+    memcpy(host + 64, "\x40\x05\x80\x52\x01\x00\x00\xd4", 8); // mov w0, #42; svc #0
+    OK(uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &uc));
+    OK(uc_mem_map_ptr(uc, code_start, 4096, UC_PROT_ALL, host));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, arm64_stop_on_svc, NULL, 1, 0));
+    OK(uc_emu_start(uc, code_start + 64, 0, 0, 0));
+    OK(uc_reg_read(uc, UC_ARM64_REG_X0, &x0));
+    TEST_CHECK(x0 == 42);
+
+    /* Warm the page with a different byte range, then invalidate the code. */
+    OK(uc_ctl_remove_cache(uc, code_start, code_start + 4));
+    memcpy(host + 64, "\x60\x0c\x80\x52", 4); // mov w0, #99
+    OK(uc_ctl_remove_cache(uc, code_start + 64, code_start + 68));
+    OK(uc_emu_start(uc, code_start + 64, 0, 0, 0));
+    OK(uc_reg_read(uc, UC_ARM64_REG_X0, &x0));
+    TEST_CHECK(x0 == 99);
+
+    /* Distinct host pages whose page numbers select the same cache slot. */
+    memcpy(other, host + 64, 8);
+    OK(uc_mem_map_ptr(uc, second, 4096, UC_PROT_ALL, other));
+    OK(uc_emu_start(uc, second, 0, 0, 0));
+    OK(uc_reg_read(uc, UC_ARM64_REG_X0, &x0));
+    TEST_CHECK(x0 == 99);
+    OK(uc_ctl_remove_cache(uc, code_start, code_start + 4));
+    memcpy(other, "\x40\x05\x80\x52", 4);
+    OK(uc_ctl_remove_cache(uc, second, second + 4));
+    OK(uc_emu_start(uc, second, 0, 0, 0));
+    OK(uc_reg_read(uc, UC_ARM64_REG_X0, &x0));
+    TEST_CHECK(x0 == 42);
+
+    /* An alias added after the first scan must receive the next invalidation.
+     * Also cover a partial-page overlap and removal between repeated lookups. */
+    for (unsigned skew = 0; skew <= 4; skew += 4) {
+        OK(uc_ctl_remove_cache(uc, code_start, code_start + 4));
+        OK(uc_mem_map_ptr(uc, alias, 4096, UC_PROT_ALL, host + skew));
+        OK(uc_emu_start(uc, alias + 64 - skew, 0, 0, 0));
+        OK(uc_reg_read(uc, UC_ARM64_REG_X0, &x0));
+        TEST_CHECK(x0 == 99);
+        /* At skew 4 this first range misses the alias, the write hits both. */
+        OK(uc_ctl_remove_cache(uc, code_start, code_start + 4));
+        OK(uc_mem_write(uc, code_start + 64, "\x40\x05\x80\x52", 4));
+        OK(uc_emu_start(uc, alias + 64 - skew, 0, 0, 0));
+        OK(uc_reg_read(uc, UC_ARM64_REG_X0, &x0));
+        TEST_CHECK(x0 == 42);
+        OK(uc_mem_unmap(uc, alias, 4096));
+        OK(uc_mem_write(uc, code_start + 64, "\x60\x0c\x80\x52", 4));
+        OK(uc_emu_start(uc, code_start + 64, 0, 0, 0));
+        OK(uc_reg_read(uc, UC_ARM64_REG_X0, &x0));
+        TEST_CHECK(x0 == 99);
+    }
+    OK(uc_close(uc));
+    free(buffer);
+}
+
+static void test_arm64_invalidate_many_aliases(void)
+{
+    uc_engine *uc;
+    uc_hook hook;
+    uint8_t buffer[8192];
+    uint8_t *host = buffer + ((-(uintptr_t)buffer) & 4095);
+    uint64_t x0 = 0;
+
+    memcpy(host, "\x40\x05\x80\x52\x01\x00\x00\xd4", 8);
+    OK(uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &uc));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, arm64_stop_on_svc, NULL, 1, 0));
+
+    /* Grow past the inline capacity. A truncated list would leave a stale
+     * translation in one of the views after the second invalidation. */
+    for (unsigned count = 1; count <= 6; count++) {
+        OK(uc_mem_map_ptr(uc, code_start * count, 4096, UC_PROT_ALL, host));
+        for (unsigned pass = 0; pass < 2; pass++) {
+            OK(uc_ctl_remove_cache(uc, code_start + 64, code_start + 68));
+            for (unsigned index = 1; index <= count; index++) {
+                OK(uc_emu_start(uc, code_start * index, 0, 0, 0));
+                OK(uc_reg_read(uc, UC_ARM64_REG_X0, &x0));
+                TEST_CHECK(x0 == (pass ? 99 : 42));
+            }
+            memcpy(host, pass ? "\x40\x05\x80\x52" : "\x60\x0c\x80\x52", 4);
+            OK(uc_ctl_remove_cache(uc, code_start, code_start + 4));
+        }
+    }
+    OK(uc_close(uc));
+}
+
 static void test_arm64_insert_after_snapshot(void)
 {
     uc_engine *uc;
@@ -3013,6 +3108,8 @@ TEST_LIST = {{"test_arm64_until", test_arm64_until},
              {"test_arm64_sparse_ram_insert", test_arm64_sparse_ram_insert},
              {"test_arm64_insert_exec_page", test_arm64_insert_exec_page},
              {"test_arm64_code_alias", test_arm64_code_alias},
+             {"test_arm64_invalidate_warm_page", test_arm64_invalidate_warm_page},
+             {"test_arm64_invalidate_many_aliases", test_arm64_invalidate_many_aliases},
              {"test_arm64_fetch_remapped_page", test_arm64_fetch_remapped_page},
              {"test_arm64_warm_hooks", test_arm64_warm_hooks},
              {"test_arm64_warm_exits", test_arm64_warm_exits},

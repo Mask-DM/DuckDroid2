@@ -252,9 +252,15 @@ Result<uint64_t> lookupByName(JavaWorld &world, InvokeContext &call, ClassLookup
 	auto text = world.stringUtf8(call.args[0]);
 	if (!text.ok()) return text.error();
 	auto &name = text.value();
-	if (name.empty() || primitiveName(name) || name.find('/') != std::string::npos)
+	// Android 15 BaseDexClassLoader.findClass passes the name to DexFile.
+	// DotToDescriptor replaces dots and preserves existing internal separators.
+	const bool dex_find = lookup == ClassLookup::Find && *loader && world.hasDexDeclarations() &&
+		!world.hasManagedCode();
+	if (name.empty() || primitiveName(name) || (!dex_find && name.find('/') != std::string::npos))
 		return Error{ ErrorCode::NotFound, "invalid binary class name: " + name };
 	std::replace(name.begin(), name.end(), '.', '/');
+	if (dex_find && !validInternalClassName(name))
+		return Error{ ErrorCode::NotFound, "invalid DEX class name: " + name };
 
 	// This host lookup supplies class metadata only. Running <clinit> needs ART.
 	auto resolved = lookup == ClassLookup::ForName && name.front() == '[' ?

@@ -128,7 +128,16 @@ python3 -B "$BIN/mcp/apk_install.py" check --environment "$ENV_DIR"
 
 ### 按需初始化单个目标库
 
-`--android-env` 下省略 `entry` 等同于 `"entry":"library"`。服务在同一运行实例中加载系统 libc 和指定目标，按需解析依赖并执行库的初始化逻辑。首次需要 Java 后端时才启动 ART。配套的 `duck-host.jar` 通过 Android 15 的 `AndroidRuntime.startReg` 注册框架 JNI，使用引导类路径和安装 APK 的 DEX，不创建 ActivityThread 或应用 Context。更换辅助模块后须用同一版本的运行包重新部署到新目录。没有后端请求时 `art_starts` 和 `art_requests` 都是 0。该入口不执行 Application 的创建、挂接或 `onCreate()`，不会在缺少数据时切换入口。`dd_application_context` 返回 `NOT_EXPOSED`。
+`--android-env` 下省略 `entry` 等同于 `"entry":"library"`。服务在同一运行实例中加载系统 libc 和指定目标，按需解析依赖并执行库的初始化逻辑。首次需要 Java 后端时才启动 ART。配套的 `duck-host.jar` 通过 Android 15 的 `AndroidRuntime.startReg` 注册框架 JNI，使用引导类路径和安装 APK 的 DEX。更换辅助模块后须用同一版本的运行包重新部署到新目录。没有后端请求时 `art_starts` 和 `art_requests` 都是 0。该入口不执行 Application 的创建、挂接或 `onCreate()`，不会在缺少数据时切换入口。`dd_application_context` 返回 `NOT_EXPOSED`。
+
+仅 `entry=library` 接受 `library_context`，准备、执行和故障详情记录选中的模式。
+
+- `none` 为默认值，仅使用引导类路径和安装 APK 的 DEX，不创建 ActivityThread 或包 Context。
+- `bind` 在首次启动 ART 时额外创建 ActivityThread、绑定信息和包 Context。此时 `ActivityThread.currentApplication()` 仍为空。由应用自身在挂接时写入的字段和创建的文件不会自动出现。没有 Java 请求时，两种模式都不启动 ART。
+
+在 `dd_case_prepare` 中设置 `"library_monitor": true` 可把单库所在的原生运行实例及其派生进程接入同一个 `art-XXXXXX.tsv`，也可经 `dd_java_history` 的 `stream=runtime` 读取。仅 `entry=library` 接受此布尔选项，默认关闭。开启后不再自动创建子进程的原始系统调用日志，`processes[].trace_paths` 可以为空。监控会增加同步写入开销，时间敏感的结果应与关闭监控的运行对照。
+
+单库的记录使用 `source=mcp`，独立 ART 后端使用 `source=worker`。两边的 PID、映像编号和管道编号可能重复。原生监控开启时，`monitor.mcp_images` 和 `monitor.mcp_syscalls` 分别统计本地映像和已发布的系统调用，含派生进程。`dd_syscalls` 仍只提供主实例的历史。按[运行时契约](../../../docs/runtime-contract.md#java-挂接采样与方法跟踪)关联管道创建、挂起、读写结果和进程回收。
 
 | `library` 示例 | 查找范围 |
 | --- | --- |
@@ -137,11 +146,46 @@ python3 -B "$BIN/mcp/apk_install.py" check --environment "$ENV_DIR"
 
 assets 目标须为唯一的 ARM64 ELF 共享库，使用 ZIP32、未加密、无压缩或 Deflate 压缩，解压后最多 128 MiB。运行时只读访问已安装的 `base.apk` 中的指定成员。该成员不会复制进原生库目录、加入搜索路径或列入 `dd_installation_list` 的库名列表。安装响应中 `target.name` 只含文件名，`target.apk_member` 保留精确成员路径。
 
-- `library_initialized=true` 表示目标加载和严格 JNI 检查通过。`application_ready=false` 表明没有启动应用。`jni_on_load_version` 为库返回的版本，没有该入口时为 `null`。`jni_registered` 统计注册的 Native 方法数。
+- `target_constructors.planned` 为本次收集到的目标库构造回调数，`completed` 只计正常完成的回调。两者均排除依赖库。回调数可能与 ELF 初始化数组槽数不同。
+- `jni_on_load` 的 `not_reached` 表示未到入口查找阶段，`not_found` 表示未找到入口，`requested` 表示已请求调用但未取得正常结果，`returned` 表示取得了返回值。仅 `returned` 时 `jni_on_load_result` 为有符号整数，含 `JNI_ERR` 的 `-1`。其余情况为 `null`，包括调用以未处理的 Java 异常结束。
+- `native_load_succeeded` 表示目标加载操作成功，包括对已返回 JNI 版本的检查。成功时才提供 `jni_on_load_version`。`library_initialized=true` 表示目标加载和严格 JNI 检查通过。`application_ready=false` 表明没有启动应用。`jni_on_load_version` 为库返回的版本，没有该入口时为 `null`。`jni_registered` 统计注册的 Native 方法数。
 - `java_demand` 统计本次实际发往 ART 后端的操作，`operations` 按操作分组，`first_operation` 和 `first_class` 记录首个请求及可报告的类名。没有请求时两者均为 `null`。`total` 等于各操作次数之和，也等于 `ok`、`missing`、`unsupported`、`thrown`、`errors`、`transport_failures`、`invalid_replies` 之和。成功会话的 `art_requests` 另计每次 ART 启动的一次握手。仅在本地完成的 JNI 操作不计入后端请求。
 - `java_demand.data_requests` 保留前 16 项得到 ok 响应的方法调用、构造和字段读取的成员信息。省略数见 `java_demand.omitted_data_requests`。ok 仅表示协议响应标签。显式空引用另带 `returned_null=true`，不记录具体值。
 - `java_demand.issues` 按响应顺序保留非 ok 请求的序号、操作、可报告的类名、成员、签名和结果类型。序号按请求发出顺序从 1 开始，不含握手。超过 8 项时保留前 7 项和最新一项，省略数见 `java_demand.omitted_issues`。预览不包含实参、对象 ID 或返回值。协议返回 missing、thrown 或 error 需结合最终加载结果解释，单独的查询未命中不能确定终止原因。
 - `jni_diagnostics` 和 `jni_requests` 描述严格 JNI 诊断。初始化失败时查看 `error.detail.step` 的 `libc`、`target` 或 `validate`，并核对失败详情。销毁前用 `dd_case_overview` 加 `include_fault=true` 复查 `library_result`。加 `include_acceptance=true` 查看 `acceptance.library_initialization`，此入口的 `context_identity` 始终为 `not_run`。
+
+### 给单库提供 Java 输入
+
+当原始 Java 方法读取由调用方准备的静态字段时，在 `dd_case_prepare` 中声明字段名。先确认字段的实际来源和类型。以下示例假设 APK 自身声明了 `example.Inputs`，含三个初始为空的静态字段。
+
+~~~json
+{
+  "case": "installed_art",
+  "entry": "library",
+  "apk": "/work/示例.apk",
+  "library": "assets/libexample.so",
+  "library_context": "bind",
+  "library_inputs": {
+    "class": "example.Inputs",
+    "context": "base",
+    "path": "fileName",
+    "directory": "parent",
+    "asset_copy": "libs/libexample.so"
+  }
+}
+~~~
+
+`class` 使用点分二进制类名，嵌套类保留 `$`。三个字段名至少指定一个，不能重复。类名和字段名只接受 ASCII 字母、数字、下划线和 `$`，点仅用于类名分隔。字段必须由该类声明、静态、非 final、非合成，执行类初始化后值仍为 null。绑定会修改本次会话的字段。getter 的实际逻辑和返回值由原始 DEX 决定。
+
+| 输入 | 字段声明类型 | 来源 |
+|---|---|---|
+| `context` | `android.content.Context` | 当前会话绑定的包 Context |
+| `path` | `java.lang.String` | 选定文件的客体路径 |
+| `directory` | `java.lang.String` | 同一文件的父目录 |
+
+`path` 和 `directory` 需要 Java 可见的普通文件。对于 assets 成员，显式给出 `asset_copy`，格式为单层目录和库文件名 `DIR/libNAME.so`。准备阶段把已验证的同一成员复制到应用私有数据目录，返回 `installation.target.private_copy`。已有副本必须为独占、内容相同的普通文件。副本随安装保留，不覆盖冲突文件，不加入库搜索路径。宿主从原 APK 成员加载目标。仅提供 Context 时省略 `asset_copy`。存放在 APK 内的标准库暂不支持文件路径输入。
+
+指定输入会在目标加载前启动 ART。在 `dd_case_run` 返回或 `error.detail` 中核对 `library_inputs_bound`。字段检查和回读成功时该值为 true，JNI 初始化结果另见 `jni_on_load_result`。输入失败时 `step=library_inputs`，该实例不再尝试载入目标。记录中的 `library-inputs` 是框架发起的一次准备请求。原始 Java 方法返回同一输入引用时，工作进程的标准错误流会记录 `DUCK_ART_LIBRARY_INPUT_RETURN` 与来源，不输出值。
 
 ### 只挂接 Application
 

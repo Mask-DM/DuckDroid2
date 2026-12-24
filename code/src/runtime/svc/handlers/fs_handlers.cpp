@@ -457,7 +457,12 @@ int64_t sysWrite(SyscallContext &ctx, uint32_t number)
 	}
 	auto *file = ctx.vfs.find(fd);
 	if (!file) return kError(kEbadf);
-	if (ctx.monitor) ctx.observePath(file->path());
+	if (ctx.monitor)
+	{
+		ctx.observePath(file->path());
+		if (!positional && file->kind() == vfs::FileKind::Pipe)
+			ctx.event.pipe_inode = static_cast<const vfs::PipeFile &>(*file).inode();
+	}
 
 	IoVec single{ ctx.args[1], ctx.args[2] };
 	std::vector<IoVec> segments;
@@ -645,6 +650,47 @@ int64_t inaccessibleRead(vfs::File &file, bool positional, uint64_t offset)
 	return offset >= status.value().size ? 0 : kError(kEfault);
 }
 
+observer::ReadSource readSource(const vfs::File &file)
+{
+	using enum observer::ReadSource;
+	switch (file.kind())
+	{
+	case vfs::FileKind::Pipe: return Pipe;
+	case vfs::FileKind::UnixSocket: return Socket;
+	case vfs::FileKind::Event: return Event;
+	case vfs::FileKind::Timer: return Timer;
+	case vfs::FileKind::Stdio: return Stdio;
+	case vfs::FileKind::Directory: return Directory;
+	case vfs::FileKind::Device:
+	case vfs::FileKind::NullDevice:
+	case vfs::FileKind::Binder: return Device;
+	case vfs::FileKind::Epoll: return Unknown;
+	default: break;
+	}
+	const auto path = file.path();
+	if (path.starts_with("/proc/"))
+	{
+		// Only report a fixed leaf class. Never copy arbitrary path text,
+		// task IDs or descriptor numbers to the monitor.
+		const auto leaf = path.substr(path.rfind('/') + 1);
+		if (leaf == "maps") return ProcMaps;
+		if (leaf == "status") return ProcStatus;
+		if (leaf == "stat") return ProcStat;
+		if (leaf == "cmdline") return ProcCmdline;
+		if (leaf == "comm") return ProcComm;
+		if (leaf == "auxv") return ProcAuxv;
+		if (leaf == "mem") return ProcMem;
+		if (leaf == "version") return ProcVersion;
+		if (leaf == "cpuinfo") return ProcCpuinfo;
+		return Proc;
+	}
+	if (path.starts_with("/sys/")) return Sys;
+	if (path.starts_with("/dev/")) return Device;
+	if (path.starts_with("/system/") || path.starts_with("/vendor/") ||
+		path.starts_with("/apex/") || path.starts_with("/product/")) return System;
+	return File;
+}
+
 std::optional<int64_t> sysRead(SyscallContext &ctx, bool positional)
 {
 	const auto fd = guestFd(ctx.args[0]);
@@ -662,6 +708,8 @@ std::optional<int64_t> sysRead(SyscallContext &ctx, bool positional)
 	auto *file = ctx.vfs.find(fd);
 	if (!file) return kError(kEbadf);
 	ctx.observePath(file->path());
+	if (ctx.monitor && ctx.event.app_file == observer::AppFile::None)
+		ctx.event.read_source = readSource(*file);
 	if (file->kind() == vfs::FileKind::UnixSocket)
 	{
 		if (positional) return kError(kEspipe);
@@ -671,7 +719,10 @@ std::optional<int64_t> sysRead(SyscallContext &ctx, bool positional)
 			return std::nullopt; // A blocking receive needs a queue and a wake source.
 	}
 	if (!positional && file->kind() == vfs::FileKind::Pipe)
+	{
+		if (ctx.monitor) ctx.event.pipe_inode = static_cast<const vfs::PipeFile &>(*file).inode();
 		return readPipe(ctx, fd, ctx.args[1], wanted);
+	}
 	if (!positional && (file->kind() == vfs::FileKind::Event || file->kind() == vfs::FileKind::Timer))
 		return readEventCounter(ctx, fd, base, wanted);
 	const auto kind = file->kind();

@@ -1188,6 +1188,7 @@ static void ram_block_add(struct uc_struct *uc, RAMBlock *new_block)
     }
     uc->ram_list.mru_block = NULL;
     uc->ram_list.host_valid = 0;
+    uc->ram_list.aliases_valid = 0;
     uc->ram_list.unaligned_blocks += ram_block_unaligned(uc, new_block);
 
     /* Write list before version */
@@ -1265,6 +1266,7 @@ void qemu_ram_free(struct uc_struct *uc, RAMBlock *block)
     QLIST_REMOVE_RCU(block, next);
     uc->ram_list.mru_block = NULL;
     uc->ram_list.host_valid = 0;
+    uc->ram_list.aliases_valid = 0;
     uc->ram_list.unaligned_blocks -= ram_block_unaligned(uc, block);
     uc->ram_list.freed = true;
     uc->ram_list.last_block = NULL;

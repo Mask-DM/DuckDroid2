@@ -68,9 +68,9 @@ class JniState
 		return vm_value_.value();
 	}
 
-	// The host object/ref tables currently have no fork rebinding contract.
-	// An untouched default world can be reconstructed by create().
-	[[nodiscard]] Result<void> checkForkState(const JniState &child) const;
+	// A fork child cannot share the parent's external ART transport or references.
+	// It may run native code until exec installs a fresh runtime.
+	[[nodiscard]] Result<void> inheritForkState(const JniState &parent);
 
 	int64_t invokeEnv(uint32_t slot, HostCallArgs &args);
 	int64_t invokeVm(uint32_t slot, HostCallArgs &args);
@@ -146,6 +146,7 @@ class JniState
 	std::unique_ptr<JavaWorld> world_;
 	RefTable refs_;
 	bool active_ = false;
+	bool native_only_child_ = false;
 
 	GuestVA env_table_;
 	GuestVA vm_table_;

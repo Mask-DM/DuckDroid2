@@ -225,16 +225,17 @@ JniState::JniState(RuntimeMemory &memory,
 
 JniState::~JniState() = default;
 
-Result<void> JniState::checkForkState(const JniState &child) const
+Result<void> JniState::inheritForkState(const JniState &parent)
 {
-	if (active_ || child.active_)
-	{
-		return Error{ ErrorCode::Unsupported, "fork after host JNI activity has no object/ref-table inheritance contract" };
-	}
-	if (env_table_ != child.env_table_ || vm_table_ != child.vm_table_ || vm_value_ != child.vm_value_)
-	{
+	if (active_ || native_only_child_ || world_->hasManagedCode())
+		return Error{ ErrorCode::InvalidArgument, "fork requires a fresh child JNI state" };
+	if (env_table_ != parent.env_table_ || vm_table_ != parent.vm_table_ || vm_value_ != parent.vm_value_)
 		return Error{ ErrorCode::Unsupported, "fork host JNI bootstrap addresses differ" };
-	}
+	if (parent.active_ && !parent.world_->hasManagedCode())
+		return Error{ ErrorCode::Unsupported, "fork after host JNI activity has no object/ref-table inheritance contract" };
+	// Guest pages preserve the VM and JNIEnv pointers. Their child-owned thunks
+	// must never resolve those pointers against a fresh, unrelated Java heap.
+	native_only_child_ = parent.native_only_child_ || parent.world_->hasManagedCode();
 	return {};
 }
 
@@ -281,7 +282,9 @@ Result<void> JniState::createTables()
 	for (uint32_t slot = 0; slot < JniSlotCount; ++slot)
 	{
 		auto entry = thunks_.add(std::string("JNIEnv::") + jniSlotName(slot),
-			[this, slot](HostCallArgs &args) -> int64_t {
+			[this, slot](HostCallArgs &args) -> Result<int64_t> {
+				if (native_only_child_)
+					return Error{ ErrorCode::Unsupported, "JNI unavailable in a native fork child before exec" };
 				return invokeEnv(slot, args);
 			}, ThunkSource::Jni);
 		if (!entry.ok())
@@ -299,7 +302,9 @@ Result<void> JniState::createTables()
 	for (uint32_t slot = 0; slot < JvmSlotCount; ++slot)
 	{
 		auto entry = thunks_.add(std::string("JavaVM::") + jvmSlotName(slot),
-			[this, slot](HostCallArgs &args) -> int64_t {
+			[this, slot](HostCallArgs &args) -> Result<int64_t> {
+				if (native_only_child_)
+					return Error{ ErrorCode::Unsupported, "JNI unavailable in a native fork child before exec" };
 				return invokeVm(slot, args);
 			}, ThunkSource::Jni);
 		if (!entry.ok())
@@ -596,6 +601,23 @@ int64_t JniState::dispatchEnv(uint32_t slot, HostCallArgs &args)
 		return static_cast<int64_t>(handle.value());
 	};
 
+	auto raiseLookupError = [&](std::string_view type, std::string_view message, const std::string &owner,
+		std::optional<uint64_t> loader) {
+		if (env_slots_.at(thread_key).pending_exception) return;
+		auto exception = world_->lookupException(type, message, tid);
+		auto current = env_slots_.find(thread_key);
+		if (exception.ok() && exception.value() && current != env_slots_.end())
+		{
+			auto &pending = current->second.pending_exception;
+			if (!pending) pending = exception.value();
+		}
+		else
+		{
+			publishMissing(observer::JniEventKind::UnsupportedFunction, owner, {}, {}, slot,
+				tid, "lookup-exception-failed", loader);
+		}
+	};
+
 	switch (slot)
 	{
 	case JniSlotGetVersion:
@@ -635,21 +657,11 @@ int64_t JniState::dispatchEnv(uint32_t slot, HostCallArgs &args)
 			}
 			publishMissing(observer::JniEventKind::MissingClass, name.value(), {}, {}, slot, tid, reason, origin);
 			const std::string_view missing = array ? lookup.missing_component : std::string_view(name.value());
-			if (world_->hasManagedCode() && !missing.empty() && !env_slots_.at(thread_key).pending_exception)
-			{
-				auto exception = world_->classLookupException(missing, tid);
-				auto current = env_slots_.find(thread_key);
-				if (exception.ok() && exception.value() && current != env_slots_.end())
-				{
-					auto &pending = current->second.pending_exception;
-					if (!pending) pending = exception.value();
-				}
-				else
-				{
-					publishMissing(observer::JniEventKind::UnsupportedFunction, name.value(), {}, {}, slot,
-						tid, "lookup-exception-failed", origin);
-				}
-			}
+			// A failed resolution above is not a negative class lookup.
+			if (!missing.empty() && (world_->hasManagedCode() ||
+				(world_->isStandaloneDexLoader(loader) && validInternalClassName(missing))))
+				raiseLookupError("java/lang/ClassNotFoundException", descriptorToClassName(missing),
+					name.value(), origin);
 			return 0;
 		}
 		return local(klass);
@@ -836,7 +848,8 @@ int64_t JniState::dispatchEnv(uint32_t slot, HostCallArgs &args)
 				signature.ok() ? signature.value() : "", slot, tid, reason, world_->definingLoader(klass));
 			return 0;
 		}
-		auto resolved = method ? world_->resolveMethod(klass, name.value(), signature.value(), is_static)
+		bool managed_miss = false;
+		auto resolved = method ? world_->resolveMethod(klass, name.value(), signature.value(), is_static, &managed_miss)
 							   : world_->resolveField(klass, name.value(), signature.value(), is_static);
 		if (!resolved.ok()) return 0;
 		if (!resolved.value())
@@ -848,8 +861,17 @@ int64_t JniState::dispatchEnv(uint32_t slot, HostCallArgs &args)
 				if (name.value().empty()) reason = "invalid-name";
 				else if (!parseMethodSignature(signature.value(), &parsed)) reason = "invalid-signature";
 			}
-			publishMissing(missing, std::string(world_->descriptorOfClass(klass)), name.value(),
-				signature.value(), slot, tid, reason, world_->definingLoader(klass));
+			const std::string owner(world_->descriptorOfClass(klass));
+			const auto loader = world_->definingLoader(klass);
+			publishMissing(missing, owner, name.value(), signature.value(), slot, tid, reason, loader);
+			if (managed_miss && !name.value().empty())
+			{
+				// ART FindMethodJNI returns a null ID and leaves NoSuchMethodError pending.
+				const auto descriptor = owner.starts_with('[') ? owner : "L" + owner + ";";
+				const std::string kind = is_static ? "static" : "non-static";
+				raiseLookupError("java/lang/NoSuchMethodError", "no " + kind + " method \"" +
+					descriptor + "." + name.value() + signature.value() + "\"", owner, loader);
+			}
 		}
 		return static_cast<int64_t>(resolved.value());
 	}
@@ -1251,6 +1273,7 @@ int64_t JniState::callMethod(uint32_t slot, HostCallArgs &args)
 	auto called = world_->invokeShim(*record, call);
 	if (!called.ok())
 	{
+		if (trace) std::fprintf(stderr, " failed\n");
 		if (call.failed_lookup)
 		{
 			const auto &request = *call.failed_lookup;

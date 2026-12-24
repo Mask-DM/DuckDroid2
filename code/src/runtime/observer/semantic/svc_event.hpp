@@ -67,6 +67,12 @@ constexpr std::string_view svcSupportName(SvcSupport support) noexcept
 	return "?";
 }
 
+enum class ReadSource : uint8_t
+{
+	Unknown, File, System, Proc, Sys, Device, Pipe, Socket, Event, Timer, Stdio, Directory,
+	ProcMaps, ProcStatus, ProcStat, ProcCmdline, ProcComm, ProcAuxv, ProcMem, ProcVersion, ProcCpuinfo
+};
+
 // Guest path classes for application I/O. These describe the name used at
 // open, not file identity or which module issued the request.
 enum class AppFile : uint8_t
@@ -121,6 +127,10 @@ struct SvcEvent
 	uint64_t result = 0;
 	SvcSupport support = SvcSupport::Supported;
 	AppFile app_file = AppFile::None;
+	// Bound when the description is looked up, before a read can block.
+	ReadSource read_source = ReadSource::Unknown;
+	// Shared across fork, dup and exec. Zero when not observing a pipe.
+	uint64_t pipe_inode = 0;
 	// Run-local name ordinals. Never retain a guest path in this metadata.
 	uint32_t app_path_id = 0;
 	AppFile rename_target = AppFile::None;

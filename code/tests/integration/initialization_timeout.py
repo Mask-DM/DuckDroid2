@@ -451,9 +451,17 @@ def check_installation_tools(process, deployed):
     prepare = schemas["dd_case_prepare"]
     fields = prepare["properties"]
     assert ("installation_id" in fields) == deployed, fields
-    assert ("entry" in fields) == deployed, fields
+    assert ("library_inputs" in fields) == deployed, fields
+    assert ("library_monitor" in fields) == deployed, fields
     if deployed:
-        assert fields["entry"]["type"] == "string" and "entry" not in prepare["required"], prepare
+        assert fields["library_monitor"]["type"] == "boolean" and "library_monitor" not in prepare["required"]
+        inputs = fields["library_inputs"]
+        assert inputs["type"] == "object" and inputs["required"] == ["class"], inputs
+        assert set(inputs["properties"]) == {"class", "context", "path", "directory", "asset_copy"}, inputs
+    for name in ("entry", "library_context"):
+        assert (name in fields) == deployed, fields
+        if deployed:
+            assert fields[name]["type"] == "string" and name not in prepare["required"], prepare
 
 
 def installation_index(call):
@@ -490,7 +498,7 @@ def check_live_installation(context, install):
         assert context[field] == install[field], (field, context, install[field])
 
 
-def check_deployed_monitor(command, ready, pending, brief):
+def check_deployed_monitor(command, ready, pending, brief, *, native=False):
     monitor = ready["monitor"]
     assert pending["monitor"] == brief["monitor"] == monitor
     assert monitor["state"] == "deferred" and monitor["scope"] == "framework_events", monitor
@@ -506,14 +514,69 @@ def check_deployed_monitor(command, ready, pending, brief):
     with trace.open() as rows:
         assert rows.readline().startswith("source\tseq\tmono_us\t")
         assert rows.readline().split("\t")[6:9] == ["session", "prepare", "deferred"]
-        assert rows.readline() == ""
+        if native:
+            assert monitor["mcp_images"] == 1 and monitor["mcp_syscalls"] == 0, monitor
+            rest = [row.split("\t") for row in rows]
+            assert len(rest) + 1 == monitor["mcp_rows"] and all(r[0] == "mcp" for r in rest)
+            assert any(r[6:9] == ["process", "image", "created"] for r in rest)
+        else:
+            assert "mcp_images" not in monitor and "mcp_syscalls" not in monitor
+            assert rows.readline() == ""
     return trace
 
 
-def check_library(command, *, cycles, apk, installation_id, library):
+def check_library_monitor(trace, started, snapshots):
+    # Child processes may publish more rows between two successful overviews.
+    images = syscalls = index = 0
+    worker = False
+    with trace.open() as rows:
+        next(rows)
+        for row in rows:
+            fields = row.split("\t")
+            if fields[0] == "worker":
+                worker = True
+                continue
+            assert fields[0] == "mcp", fields
+            images += fields[6:9] == ["process", "image", "created"]
+            syscalls += fields[6] == "svc" and fields[7] not in ("host", "trap")
+            while index < len(snapshots) and int(fields[1]) == snapshots[index]["mcp_rows"]:
+                monitor = snapshots[index]
+                assert (monitor["mcp_images"], monitor["mcp_syscalls"]) == (images, syscalls), monitor
+                index += 1
+            if index == len(snapshots) and worker and started:
+                break
+    assert worker == bool(started) and index == len(snapshots), (worker, index, snapshots)
+
+
+def check_library_progress(run, context):
+    assert run["library_context"] == context and run["application_ready"] is False, run
+    if "library_inputs_bound" in run:
+        assert context == "bind" and type(run["library_inputs_bound"]) is bool, run
+        assert run["library_inputs_bound"] == (run.get("step") not in ("library_inputs", "libc")), run
+    counts = run["target_constructors"]
+    assert type(counts["completed"]) is type(counts["planned"]) is int, counts
+    assert 0 <= counts["completed"] <= counts["planned"], counts
+    state, result = run["jni_on_load"], run["jni_on_load_result"]
+    assert state in ("not_reached", "not_found", "requested", "returned"), run
+    if state == "returned":
+        assert type(result) is int and -(1 << 31) <= result < (1 << 31), run
+    else:
+        assert result is None, run
+    if state != "not_reached":
+        assert counts["completed"] == counts["planned"], counts
+    if run["native_load_succeeded"] is True:
+        assert state in ("not_found", "returned"), run
+        assert run["jni_on_load_version"] == result and result in (None, 0x10002, 0x10004, 0x10006), run
+    else:
+        assert run["native_load_succeeded"] is False and run["library_initialized"] is False, run
+        assert "jni_on_load_version" not in run, run
+
+
+def check_library(command, *, cycles, apk, installation_id, library, library_context=None):
     """Run the selected SO first, then reopen the same installation by ID."""
     world = "library"
     prepare = {"case": "installed_art", "world": world, "library": library}
+    expected_context = "none" if library_context is None else library_context
     query = {"world": world, "include_java": True, "include_host_memory": True,
              "include_fault": True, "include_acceptance": True}
     acceptance = dict(scope="library", library_initialization="not_run", context_identity="not_run")
@@ -527,12 +590,36 @@ def check_library(command, *, cycles, apk, installation_id, library):
         for unsupported in (None, True, 1, "", "Library", "library ", "unknown"):
             refused = call("dd_case_prepare", **prepare, **source, entry=unsupported)
             assert refused["error"]["code"] == "BAD_ARGUMENT", refused
+        for unsupported in (None, True, 1, "", "Bind", "bind ", "unknown"):
+            refused = call("dd_case_prepare", **prepare, **source, library_context=unsupported)
+            assert refused["error"]["code"] == "BAD_ARGUMENT", refused
+        for unsupported in (None, 0, 1, "true", [], {}):
+            refused = call("dd_case_prepare", **prepare, **source, library_monitor=unsupported)
+            assert refused["error"]["code"] == "BAD_ARGUMENT", refused
+        names = {"class": "example.Inputs", "context": "base"}
+        for inputs in (None, "base", {}, {"class": "example.Inputs"}, dict(names, context=1),
+                       dict(names, path="base"), dict(names, unknown="foo"), dict(names, asset_copy="dir/libx.so")):
+            refused = call("dd_case_prepare", **prepare, **source, library_context="bind", library_inputs=inputs)
+            assert refused["error"]["code"] == "BAD_ARGUMENT", refused
+        assert call("dd_case_prepare", **prepare, **source, library_inputs=names)["error"]["code"] == "BAD_ARGUMENT"
+        for entry in ("attach", "application"):
+            refused = call("dd_case_prepare", **prepare, **source, entry=entry, library_monitor=True)
+            assert refused["error"]["code"] == "BAD_ARGUMENT", refused
+            for context in ("none", "bind"):
+                refused = call("dd_case_prepare", case="installed_art", world=world, **source,
+                               entry=entry, library_context=context)
+                assert refused["error"]["code"] == "BAD_ARGUMENT", refused
         assert call("dd_case_list")["live"] == []
         assert installation_index(call) == (existing, invalid)
         for cycle in range(1, cycles + 1):
-            # Omit entry on the first cycle so the default is exercised too.
+            # Exercise defaults on first use and explicit values on reopen.
+            if library_context is not None or cycle > 1:
+                prepare["library_context"] = expected_context
+            if cycle > 1:
+                prepare["library_monitor"] = True
             ready = call("dd_case_prepare", **prepare, **source, history_memory_bytes="0")
             assert ready["entry"] == "library" and ready["art_state"] == "deferred", ready
+            assert ready["library_context"] == expected_context, ready
             assert ready["art_startup_timing"] is False, ready
             receipt = ready["installation"]
             assert receipt["target"]["name"] == Path(library).name, receipt
@@ -541,16 +628,21 @@ def check_library(command, *, cycles, apk, installation_id, library):
             if "installation_id" in source:
                 assert receipt["id"] == source["installation_id"] and receipt["reused"], receipt
             pending = call("dd_case_overview", **query)
-            trace = check_deployed_monitor(command, ready, pending, call("dd_case_overview", world=world))
+            trace = check_deployed_monitor(command, ready, pending, call("dd_case_overview", world=world),
+                                           native=cycle > 1)
             assert pending["entry"] == "library" and "library_result" not in pending, pending
+            assert pending["library_context"] == expected_context, pending
             assert pending["acceptance"] == acceptance, pending
             assert pending["java"]["art_starts"] == pending["java"]["art_requests"] == 0, pending
             assert pending["host_memory"]["art_worker"] is None and process_resources(process.pid)["children"] == []
             assert not application_fields.intersection(pending), pending
             run = call("dd_case_run", world=world, include_acceptance=True)
+            detail = run.get("error", {}).get("detail", run)
+            if detail.get("entry") == "library":
+                check_library_progress(detail, expected_context)
             assert "error" not in run and run["entry"] == "library", run
             assert run["library"] == receipt["target"]["name"], run
-            assert run["library_initialized"] is True and run["application_ready"] is False, run
+            assert run["library_initialized"] is True and run["native_load_succeeded"] is True, run
             assert all(type(run[k]) is int and run[k] >= 0
                        for k in ("jni_registered", "jni_diagnostics", "art_starts", "art_requests")), run
             assert run["jni_requests"]["total"] == run["jni_diagnostics"] == 0, run
@@ -591,9 +683,18 @@ def check_library(command, *, cycles, apk, installation_id, library):
             assert active["acceptance"] == run["acceptance"] == dict(acceptance, library_initialization="passed"), run
             state = "active" if run["art_starts"] else "deferred"
             assert run["monitor"]["state"] == active["monitor"]["state"] == state, active
-            assert call("dd_case_overview", world=world)["monitor"] == active["monitor"]
+            brief = call("dd_case_overview", world=world)["monitor"]
             assert active["monitor"]["file"] == trace.name
+            if cycle > 1:
+                snapshots = [run["monitor"], active["monitor"], brief]
+                assert all(item["file"] == trace.name and item["state"] == state and
+                           item["scope"] == "framework_events" for item in snapshots), snapshots
+            else:
+                snapshots = []
+                assert brief == active["monitor"], brief
+            assert active["library_context"] == expected_context, active
             retained = active["library_result"]
+            check_library_progress(retained, expected_context)
             assert not application_fields.intersection(retained), retained
             assert all(run[k] == v for k, v in retained.items()) and retained["java_demand"] == demand, active
             java = active["java"]
@@ -605,8 +706,7 @@ def check_library(command, *, cycles, apk, installation_id, library):
             again = call("dd_case_overview", **query)
             assert all(again[k] == active[k] for k in ("java", "library_result", "acceptance")), again
             assert call("dd_case_destroy", world=world)["live"] == []
-            with trace.open() as rows:
-                assert any(row.startswith("worker\t") for row in rows) == bool(run["art_starts"])
+            check_library_monitor(trace, run["art_starts"], snapshots)
             assert process_resources(process.pid)["children"] == []
             print(json.dumps({"cycle": cycle, "installation": receipt, "run": run, "java": java}), flush=True)
             source = {"installation_id": receipt["id"], "entry": "library"}
@@ -712,7 +812,8 @@ def check_application(command, *, expect_failure, cycles=2, apk=None, library=No
         assert len(cases) == 1, cases
         case = cases[0]
         if deployed:
-            assert set(case["prepare"]) == {"apk", "installation_id", "library", "entry"}, case
+            assert set(case["prepare"]) == {"apk", "installation_id", "library", "library_context",
+                                            "library_inputs", "library_monitor", "entry"}, case
             prepare["entry"] = mode
             assert case["environment"]["api"] == 35, case
             assert call("dd_installation_list", after_id="../invalid")["error"]["code"] == "BAD_ARGUMENT"
@@ -1374,6 +1475,7 @@ if __name__ == "__main__":
         source.add_argument("--apk")
         source.add_argument("--installation-id")
         parser.add_argument("--library")
+        parser.add_argument("--library-context", choices=("none", "bind"))
         parser.add_argument("command", nargs=argparse.REMAINDER, metavar="SERVER OPTIONS")
         args = parser.parse_args(sys.argv[2:])
         if args.cycles < 1 or len(args.command) < 3 or args.command[1] not in ("--installed-art", "--android-env"):
@@ -1383,8 +1485,10 @@ if __name__ == "__main__":
             if not deployed or not args.library or not (args.apk or args.installation_id):
                 parser.error("--entry library requires --android-env, --library and either --apk or --installation-id")
             check_library(args.command, cycles=args.cycles, apk=args.apk, installation_id=args.installation_id,
-                          library=args.library)
+                          library=args.library, library_context=args.library_context)
         else:
+            if args.library_context is not None:
+                parser.error("--library-context requires --entry library")
             if args.installation_id is not None:
                 parser.error("--installation-id requires --entry library")
             if deployed != bool(args.apk) or (not deployed and args.library is not None) or args.library == "":
@@ -1434,6 +1538,19 @@ if __name__ == "__main__":
             result = subprocess.run([sys.argv[1], *command[1:], "--art-attach-only", *extra], input="",
                                     capture_output=True, text=True, timeout=3)
             assert result.returncode == 2 and "--art-attach-only" in result.stderr, result
+        for phase in ("attach", "create"):
+            result = subprocess.run([sys.argv[1], *command[1:], "--art-dex-application", phase],
+                                    input="", capture_output=True, text=True, timeout=3)
+            assert result.returncode == 1 and "cannot open install record" in result.stderr, result
+        option = "--art-dex-application"
+        for extra, reason in ((["bad"], option), (["attach", option, "create"], option),
+                              (["create", "--art-bind-only"], option), (["attach", "--art-startup-timing"], option),
+                              (["create", "--art-attach-only"], option), (["attach", "--runtime-loaders"], option),
+                              (["create", "--art-dex-only"], "--art-dex-only"),
+                              (["attach", "--art-package-cache", "read"], "ART package cache")):
+            result = subprocess.run([sys.argv[1], *command[1:], option, *extra],
+                                    input="", capture_output=True, text=True, timeout=3)
+            assert result.returncode == 2 and reason in result.stderr, result
         invalid = [["--init-timeout-us", value] for value in ("-1", "0", "1s", "0x10", str(2**64))]
         for extra in [["--exec", "/other"], ["--art-report-fd", "3"], ["--art-monitor-fd", "3"],
                       ["--art-monitor"], ["--art-monitor", ""], ["--art-monitor", empty] * 2,

@@ -101,7 +101,8 @@ bool AospDex::visit(std::string_view descriptor, const ClassVisitor &onClass,
 		for (const auto &field : accessor.GetFields())
 		{
 			const auto &id = file_->GetFieldId(field.GetIndex());
-			onField(file_->GetFieldNameView(id), file_->GetFieldTypeDescriptorView(id), field.IsStatic());
+			onField(file_->GetFieldNameView(id), file_->GetFieldTypeDescriptorView(id), field.IsStatic(),
+				field.IsFinal(), (field.GetAccessFlags() & art::kAccVolatile) != 0);
 		}
 	}
 	return true;

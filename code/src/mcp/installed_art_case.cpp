@@ -12,6 +12,7 @@
 #include "mcp/art_method_trace.hpp"
 #include "mcp/java_history.hpp"
 #include "runtime/jni/world/art_process.hpp"
+#include "runtime/jni/world/managed_code.hpp"
 #include "runtime/observer/diagnostic/fault_json.hpp"
 #include "runtime/observer/diagnostic/jni_requests.hpp"
 #include "runtime/observer/semantic/svc_event.hpp"
@@ -110,6 +111,11 @@ void appendMonitor(Json &out, const runtime::jni::ArtDiagnostics &status, bool s
 	auto &monitor = out["monitor"] = Json{ { "file", status.monitor->file() }, { "scope", "framework_events" },
 		{ "state", state }, { "mcp_rows", parent.rows } };
 	if (in_analysis) monitor["directory"] = "analysis";
+	if (parent.images)
+	{
+		monitor["mcp_images"] = parent.images;
+		monitor["mcp_syscalls"] = parent.syscalls;
+	}
 	if (parent.write_errno) monitor["mcp_write_errno"] = parent.write_errno;
 	if (!summary) return;
 	const auto &s = *summary;
@@ -197,9 +203,48 @@ struct LibraryEntry
 {
 	std::string libc;
 	std::string target;
+	std::string context;
+	Json inputs;
+	std::shared_ptr<runtime::jni::ManagedCodeBackend> provider;
 	Json result;
 	bool initialized = false;
 };
+
+Json libraryInputSchema()
+{
+	Json properties = Json::object();
+	for (const auto name : { "class", "context", "path", "directory", "asset_copy" })
+		properties[name] = Json{ { "type", "string" }, { "minLength", 1 } };
+	return Json{ { "type", "object" }, { "properties", std::move(properties) },
+		{ "required", Json::array({ "class" }) }, { "additionalProperties", false },
+		{ "description", "Bind empty static fields of one APK class. context, path and directory name the "
+			"fields for the package Context, library file and parent. asset_copy selects DIR/libNAME.so "
+			"under private data for an assets/ member. Requires library_context=bind." } };
+}
+
+bool validLibraryInputs(const Json &inputs)
+{
+	const auto &owner = inputs.at("class").get_ref<const std::string &>();
+	if (owner.empty() || owner.front() == '.' || owner.back() == '.' || owner.find("..") != owner.npos)
+		return false;
+	std::set<std::string> fields;
+	for (const auto &[key, item] : inputs.items())
+	{
+		if (!item.is_string()) return false;
+		const auto &value = item.get_ref<const std::string &>();
+		if (value.empty() || value.size() > 512 || value.find_first_of("\t\r\n\0", 0, 4) != value.npos)
+			return false;
+		if (key == "asset_copy") continue;
+		constexpr std::string_view names = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$";
+		if (key == "class")
+		{
+			if (value.find_first_not_of(std::string(names) + ".") != value.npos) return false;
+		}
+		else if ((key != "context" && key != "path" && key != "directory") ||
+			value.find_first_not_of(names) != value.npos || !fields.insert(value).second) return false;
+	}
+	return !fields.empty() && (!inputs.contains("asset_copy") || inputs.contains("path") || inputs.contains("directory"));
+}
 
 Json demandSummary(const runtime::jni::ArtDemand &d)
 {
@@ -260,6 +305,7 @@ class InstalledSession final : public CaseSession
 		if (library_)
 		{
 			out["entry"] = "library";
+			out["library_context"] = library_->context;
 			if (ran_ && !out.contains("library_initialized")) out["library_result"] = library_->result;
 		}
 		std::lock_guard guard(diagnostics_->mutex);
@@ -502,8 +548,18 @@ class InstalledSession final : public CaseSession
 		});
 		const auto start = std::chrono::steady_clock::now();
 		auto libc = instance_->loadLibrary(entry.libc);
-		auto target = libc.ok() ? instance_->loadLibraryWithInfo(entry.target) :
-			Result<runtime::RuntimeInstance::LibraryLoadInfo>(libc.error());
+		runtime::RuntimeInstance::LibraryLoadProgress progress;
+		Result<void> inputs;
+		if (libc.ok() && entry.provider)
+		{
+			const auto &target = installation_->receipt.at("target");
+			const auto file = target.value("private_copy", givenText(target, "guest_path"));
+			const auto &spec = entry.inputs;
+			inputs = entry.provider->bindLibraryInputs(givenText(spec, "class"), spec.value("context", "-"),
+				spec.value("path", "-"), spec.value("directory", "-"), file);
+		}
+		auto target = libc.ok() && inputs.ok() ? instance_->loadLibraryWithInfo(entry.target, progress) :
+			Result<runtime::RuntimeInstance::LibraryLoadInfo>(libc.ok() ? inputs.error() : libc.error());
 		instance_->removeJniListener(listener);
 		const auto elapsed = std::chrono::steady_clock::now() - start;
 		const auto usage = instance_->javaUsage();
@@ -513,9 +569,22 @@ class InstalledSession final : public CaseSession
 		entry.initialized = target.ok() && !count && available && instance_->takesCalls();
 		auto &out = entry.result;
 		out = Json{ { "entry", "library" }, { "library", installation_->receipt.at("target").at("name") },
-			{ "library_initialized", entry.initialized }, { "application_ready", false },
+			{ "library_context", entry.context }, { "library_initialized", entry.initialized }, { "application_ready", false },
 			{ "load_us", std::chrono::duration_cast<Micros>(elapsed).count() },
 			{ "jni_registered", usage.registered_natives }, { "jni_diagnostics", count }, { "jni_requests", requests } };
+		if (entry.provider) out["library_inputs_bound"] = libc.ok() && inputs.ok();
+		out["native_load_succeeded"] = target.ok();
+		out["jni_on_load_result"] = progress.on_load_result ? Json(*progress.on_load_result) : Json(nullptr);
+		out["target_constructors"] = Json{ { "planned", progress.constructors_planned },
+			{ "completed", progress.constructors_completed } };
+		using OnLoad = runtime::RuntimeInstance::LibraryLoadProgress::OnLoad;
+		switch (progress.on_load)
+		{
+		case OnLoad::NotReached: out["jni_on_load"] = "not_reached"; break;
+		case OnLoad::NotFound: out["jni_on_load"] = "not_found"; break;
+		case OnLoad::Requested: out["jni_on_load"] = "requested"; break;
+		case OnLoad::Returned: out["jni_on_load"] = "returned"; break;
+		}
 		if (target.ok())
 		{
 			const auto version = target.value().jni_on_load_version;
@@ -535,7 +604,8 @@ class InstalledSession final : public CaseSession
 		appendHistory(out);
 		if (!entry.initialized)
 		{
-			out["step"] = !libc.ok() ? "libc" : !target.ok() ? "target" : "validate";
+			out["step"] = !libc.ok() ? "libc" : !inputs.ok() ? "library_inputs" :
+				!target.ok() ? "target" : "validate";
 			// Host paths in loader errors are private, including the installation directory.
 			std::string reason = !target.ok() ? target.error().message :
 				count ? "strict JNI validation failed" : !available ? "ART backend closed" :
@@ -593,6 +663,12 @@ class InstalledArtCase final : public Case
 					{ "installation_id", "Existing ID from dd_installation_list, instead of apk" },
 					{ "library", "ARM64 library name or exact lib/arm64-v8a/ member. Required only for entry=library. "
 						"entry=library and entry=attach also accept an exact assets/libNAME.so member." },
+					{ "library_inputs", libraryInputSchema() },
+					{ "library_monitor", { { "type", "boolean" }, { "description",
+						"Only for entry=library. Record native process and syscall metadata in the shared "
+						"monitor instead of implicit child trace files (default false)." } } },
+					{ "library_context", "Only for entry=library. none (default) uses APK DEX. "
+						"bind prepares ActivityThread and package Context before Application creation." },
 					{ "entry", "library (default) loads the target with on-demand ART and APK DEX. "
 						"attach creates the declared Application and verifies its Context before onCreate. "
 						"application also calls onCreate." } } },
@@ -635,6 +711,18 @@ class InstalledArtCase final : public Case
 			const auto entry = givenTextOr(arguments, "entry", "library");
 			if (entry != "library" && entry != "attach" && entry != "application")
 				return fail(Code::BadArgument, "entry must be library, attach or application");
+			if (entry != "library" && arguments.contains("library_context"))
+				return fail(Code::BadArgument, "library_context requires entry=library");
+			if (const auto it = arguments.find("library_monitor"); it != arguments.end() &&
+				(entry != "library" || !it->is_boolean()))
+				return fail(Code::BadArgument, "library_monitor requires entry=library and a boolean");
+			const auto context = givenTextOr(arguments, "library_context", "none");
+			if (context != "none" && context != "bind")
+				return fail(Code::BadArgument, "library_context must be none or bind");
+			const auto inputs = arguments.find("library_inputs");
+			if (inputs != arguments.end() &&
+				(entry != "library" || context != "bind" || !validLibraryInputs(*inputs)))
+				return fail(Code::BadArgument, "library_inputs requires library_context=bind and distinct named input fields");
 			auto staged = prepareInstallation(environment_, arguments, config.initialization.get());
 			if (!staged.ok()) return staged.error();
 			installation = std::move(staged).value();
@@ -657,7 +745,17 @@ class InstalledArtCase final : public Case
 				config.default_timeout_us = first_request_timeout_us_ + 60'000'000;
 				std::erase(command, "--runtime-loaders");
 				std::erase(command, "--art-startup-timing");
-				command.emplace_back("--art-dex-only");
+				library->context = context;
+				if (inputs != arguments.end())
+				{
+					const auto &target = installation->receipt.at("target");
+					if (inputs->contains("asset_copy") && target.value("private_copy", "") !=
+						"/data/data/" + givenText(installation->receipt, "package") + "/" + givenText(*inputs, "asset_copy"))
+						return fail(Code::CaseFailed, "verified asset copy missing from installation");
+					library->inputs = *inputs;
+				}
+				answer["library_context"] = context;
+				command.emplace_back(context == "bind" ? "--art-bind-only" : "--art-dex-only");
 			}
 			else if (entry == "attach")
 			{
@@ -677,13 +775,6 @@ class InstalledArtCase final : public Case
 			answer["environment"] = system_;
 		}
 		if (config.initialization) config.initialization->enter("runtime");
-		auto instance = runtime::RuntimeInstance::create(config);
-		if (!instance.ok()) return failed("runtime", instance.error());
-		if (recording && !recording->begin(*instance.value()))
-		{
-			return fail(Code::CaseFailed, "cannot start syscall history", Json{ { "step", "history" } });
-		}
-
 		std::shared_ptr<StartupProfile> profile;
 		if (std::ranges::find(command, "--art-startup-timing") != command.end())
 		{
@@ -710,13 +801,24 @@ class InstalledArtCase final : public Case
 			if (!diagnostics->monitor)
 				return fail(Code::CaseFailed, "cannot create ART monitor file", Json{ { "step", "art_monitor" } });
 			diagnostics->monitor->record(0, 0, 0, "session", "prepare", "deferred");
-			appendMonitor(answer, *diagnostics, false, monitor_in_analysis);
+			// Observe the native instance from creation. Fork and exec inherit
+			// this producer, while the ART worker owns a separate sequence.
+			if (library && arguments.value("library_monitor", false)) config.monitor = diagnostics->monitor;
 		}
+		auto instance = runtime::RuntimeInstance::create(config);
+		if (!instance.ok()) return failed("runtime", instance.error());
+		if (recording && !recording->begin(*instance.value()))
+		{
+			return fail(Code::CaseFailed, "cannot start syscall history", Json{ { "step", "history" } });
+		}
+
+		appendMonitor(answer, *diagnostics, false, monitor_in_analysis);
 		auto backend = runtime::jni::startArtProcess(command, runtime::jni::ArtStartup::OnDemand,
 			config.initialization, profile, first_request_timeout_us_, diagnostics);
 		if (!backend.ok()) return failed("art", backend.error());
 		auto installed = instance.value()->installManagedCode(backend.value());
 		if (!installed.ok()) return failed("install_managed_code", installed.error());
+		if (library && !library->inputs.is_null()) library->provider = backend.value();
 		active_ = backend.value();
 		answer["art_state"] = instance.value()->javaUsage().art->state;
 		answer["art_first_request_timeout_us"] = first_request_timeout_us_;

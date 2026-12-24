@@ -591,6 +591,31 @@ uint64_t RunMonitor::observe(EventBus &bus, uint32_t pid, uint32_t parent_pid)
 			if (e.number == svc::kSysConnect)
 				self->writeRow(image, pid, e.tid, "svc_option", "connect", missingUnixPeer(e.missing_path), 0, e.seq);
 		}
+		// svc.value is errno. Preserve the actual result even for a null wait
+		// status pointer and for reads outside the classified app directories.
+		if (syscall && e.pipe_inode)
+		{
+			self->writeRow(image, pid, e.tid, "pipe", e.name, "complete", e.pipe_inode, e.seq);
+			if (e.number == svc::kSysWrite || e.number == svc::kSysWritev)
+				self->writeRow(image, pid, e.tid, "write_result", e.name, "pipe", result, e.seq);
+		}
+		if (syscall && e.number == svc::kSysWait4)
+		{
+			const auto requested = static_cast<int32_t>(e.args[0]);
+			self->writeRow(image, pid, e.tid, "wait_result", "wait4",
+				e.args[2] & 1 ? "poll" : "blocking", result, requested > 0 ? requested : 0);
+		}
+		if (syscall && e.app_file == AppFile::None &&
+			(e.number == svc::kSysRead || e.number == svc::kSysPread64))
+		{
+			constexpr std::string_view sources[]{ "unclassified", "file", "system", "proc", "sys", "device",
+				"pipe", "socket", "event", "timer", "stdio", "directory",
+				"proc_maps", "proc_status", "proc_stat", "proc_cmdline", "proc_comm", "proc_auxv",
+				"proc_mem", "proc_version", "proc_cpuinfo" };
+			static_assert(std::size(sources) == static_cast<size_t>(ReadSource::ProcCpuinfo) + 1);
+			self->writeRow(image, pid, e.tid, "read_result", e.name,
+				sources[static_cast<size_t>(e.read_source)], result, e.seq);
+		}
 		if (syscall && e.app_file != AppFile::None)
 		{
 			self->recordAppPath(image, pid, e, error, false);

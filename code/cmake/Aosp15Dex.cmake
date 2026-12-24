@@ -67,6 +67,7 @@ ${open_common}
 
   add_library(duckemu_aosp15_dex STATIC
     "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/runtime/jni/dex/aosp_dex.cpp"
+    "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/runtime/jni/dex/field_flow.cpp"
     "${out}/memory_loader.cc" "${base}/threads.cpp" ${host_log_objects}
     "${dex}/standard_dex_file.cc" "${dex}/compact_dex_file.cc" "${dex}/compact_offset_table.cc"
     "${dex}/dex_file.cc" "${dex}/dex_file_verifier.cc" "${dex}/dex_instruction.cc"

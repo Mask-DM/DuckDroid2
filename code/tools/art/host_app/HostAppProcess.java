@@ -112,31 +112,36 @@ public final class HostAppProcess {
             return;
         }
         boolean discover = args.length == 9 && "--runtime-loaders".equals(args[8]);
-        boolean servingArgs = args.length == 8 || discover;
+        String mode = args.length == 8 || discover ? args[7] : "";
+        boolean dexSession = !discover && (mode.equals("--serve-dex-attach") || mode.equals("--serve-dex-create"));
         StartupBoundary boundary = StartupBoundary.CREATE;
-        if (args.length == 8 && "--serve-bind".equals(args[7])) {
+        if (!discover && mode.equals("--serve-bind")) {
             boundary = StartupBoundary.BIND;
-        } else if (servingArgs && "--serve-attach".equals(args[7])) {
+        } else if (mode.equals("--serve-attach") || mode.equals("--serve-dex-attach")) {
             boundary = StartupBoundary.ATTACH;
         }
-        boolean profile = boundary == StartupBoundary.ATTACH || (servingArgs && "--serve-profile".equals(args[7]));
-        boolean serve = boundary == StartupBoundary.BIND || profile || (servingArgs && "--serve".equals(args[7]));
+        // DEX sessions use the line protocol from the first reply. Only the internal
+        // attach observer understands the binary startup checkpoints.
+        boolean profile = mode.equals("--serve-attach") || mode.equals("--serve-profile");
+        boolean serve = dexSession || boundary == StartupBoundary.BIND || profile || mode.equals("--serve");
         if (args.length != 7 && !serve) {
             throw new IllegalArgumentException(
                     "expected apk package dataDir deviceProtectedDataDir nativeLibraryDir applicationClass"
-                            + " frameworkJniLibrary [--serve-bind | (--serve|--serve-profile|--serve-attach)"
+                            + " frameworkJniLibrary [--serve-bind | --serve-dex-attach | --serve-dex-create"
+                            + " | (--serve|--serve-profile|--serve-attach)"
                             + " [--runtime-loaders]]");
         }
         if (serve) {
             ArtWorker.requireArm64Process();
         }
-        boolean report = serve && boundary != StartupBoundary.BIND && Boolean.getBoolean("duckdroid.art.report");
+        boolean report = serve && !dexSession && boundary != StartupBoundary.BIND
+                && Boolean.getBoolean("duckdroid.art.report");
         try (OutputStream replies = serve ? ArtWorker.openReplies() : null) {
             OutputStream events = profile || report ? replies : null;
             ArtWorker.Session session;
             try {
                 try {
-                    session = startApplication(args, serve, events, profile, discover, boundary);
+                    session = startApplication(args, serve, events, profile, discover, boundary, dexSession);
                 } finally {
                     ServiceCall.close();
                 }
@@ -167,7 +172,7 @@ public final class HostAppProcess {
     }
 
     private static ArtWorker.Session startApplication(String[] args, boolean serve,
-            OutputStream events, boolean profile, boolean discover, StartupBoundary boundary)
+            OutputStream events, boolean profile, boolean discover, StartupBoundary boundary, boolean dexSession)
             throws Exception {
         String apk = args[0];
         String packageName = args[1];
@@ -230,6 +235,7 @@ public final class HostAppProcess {
         }
 
         final String declaredFactory = info.appComponentFactory;
+        final String declaredApp = info.className;
         bindRuntime(info);
         Object thread = newActivityThread(threadClass);
         Class<?> compatClass = Class.forName("android.content.res.CompatibilityInfo");
@@ -242,7 +248,8 @@ public final class HostAppProcess {
                 + " process=" + Process.myProcessName() + " appProcess=" + Application.getProcessName());
 
         String applicationName = profile && Boolean.getBoolean("duckdroid.art.lifecycle")
-                ? diagnosticClassName(info.className) : null;
+                ? diagnosticClassName(info.className == null ? Application.class.getName() : info.className)
+                : null;
         // Observe initial package loading as a reference for later opens in attach.
         try (DexEvents dex = DexEvents.start(events, applicationName)) {
             Object loadedApk = newLoadedApk(threadClass, loadedApkClass, thread, info, compatClass, compat);
@@ -255,6 +262,10 @@ public final class HostAppProcess {
 
             System.out.println("DUCK_ART_BOUND_APPLICATION_OK");
 
+            // ActivityThread.handleBindApplication sets both policies before app code runs.
+            StrictMode.class.getMethod("initThreadDefaults", ApplicationInfo.class).invoke(null, info);
+            StrictMode.class.getMethod("initVmDefaults", ApplicationInfo.class).invoke(null, info);
+
             PackageManagerBinder manager = installPackageManager(threadClass, parsed, installed, permissions);
             String ops = "com.android.internal.app.IAppOpsService";
             installLocalService(Context.APP_OPS_SERVICE, ops, Class.forName(ops), new InstalledAppOps(installed));
@@ -264,7 +275,7 @@ public final class HostAppProcess {
             checkStorageContexts(context, dataDir, deviceProtectedDataDir);
             installUserManager(installed);
             installContentService();
-            reportComponentFactory(loadedApkClass, loadedApk, context, declaredFactory, events);
+            Object factory = reportComponentFactory(loadedApkClass, loadedApk, context, declaredFactory, events);
             permissions.bind(context, parsed, installed);
             String shortcut = "android.content.pm.IShortcutService";
             installLocalService(Context.SHORTCUT_SERVICE, shortcut, Class.forName(shortcut),
@@ -343,6 +354,16 @@ public final class HostAppProcess {
                     }
                 }
                 ServiceCall.phase = "session";
+                if (dexSession) {
+                    // LoadedApk creates a separate base ContextImpl for Application.attach.
+                    // Compare their application identities, never the two ContextImpl objects.
+                    if (threadClass.getMethod("currentApplication").invoke(null) != application
+                            || context.getApplicationContext() != application) {
+                        throw new IllegalStateException("ActivityThread and package Application disagree");
+                    }
+                    String stage = boundary == StartupBoundary.ATTACH ? "attach" : "create";
+                    return ArtWorker.installedSession(context, application, factory, stage, declaredApp, declaredFactory);
+                }
                 return serve ? ArtWorker.applicationSession(application, context, discover) : null;
             } finally {
                 // Apps targeting O-MR1 or newer may install their own policy at startup.
@@ -356,7 +377,7 @@ public final class HostAppProcess {
 
     // LoadedApk has initialized the package loader while creating ContextImpl.
     // Inspect the selected instance, without loading the declared class a second time.
-    private static void reportComponentFactory(Class<?> type, Object loadedApk, Context context,
+    private static Object reportComponentFactory(Class<?> type, Object loadedApk, Context context,
             String declared, OutputStream events) throws Exception {
         Method getter = type.getDeclaredMethod("getAppFactory");
         getter.setAccessible(true);
@@ -371,6 +392,7 @@ public final class HostAppProcess {
                     .getBytes(StandardCharsets.US_ASCII);
             writeFrame(events, 'F', payload);
         }
+        return factory;
     }
 
     // One startup protocol per dedicated process. The output lock also
@@ -1011,7 +1033,9 @@ public final class HostAppProcess {
         if (info.processName == null) {
             info.processName = info.packageName;
         }
-        if (info.className == null) {
+        // LoadedApk selects the default locally. Keep an omitted name null for the
+        // component factory and package service, except for a manual custom override.
+        if (info.className == null && !Application.class.getName().equals(applicationClass)) {
             info.className = applicationClass;
         }
         return info;
@@ -1221,6 +1245,7 @@ public final class HostAppProcess {
                 || (application.flags & installed.flags & ApplicationInfo.FLAG_INSTALLED) == 0
                 || !Objects.equals(primaryCpuAbi(application), primaryCpuAbi(installed))
                 || application.targetSdkVersion != installed.targetSdkVersion
+                || !Objects.equals(application.className, installed.className)
                 || !Objects.equals(application.appComponentFactory, installed.appComponentFactory)
                 || !installed.sourceDir.equals(application.sourceDir)
                 || !installed.publicSourceDir.equals(application.publicSourceDir)
@@ -1379,13 +1404,34 @@ public final class HostAppProcess {
         }
     }
 
+    // Parcel.enforceInterface installs the inbound StrictMode mask, including
+    // PENALTY_GATHER. Local Binder.transact can run on the caller's own thread.
+    private abstract static class LocalServiceBinder extends Binder {
+        @Override
+        protected final boolean onTransact(int code, Parcel data, Parcel reply, int flags)
+                throws RemoteException {
+            StrictMode.ThreadPolicy caller = StrictMode.getThreadPolicy();
+            try {
+                return dispatchTransaction(code, data, reply, flags);
+            } finally {
+                StrictMode.setThreadPolicy(caller);
+            }
+        }
+
+        protected boolean dispatchTransaction(int code, Parcel data, Parcel reply, int flags)
+                throws RemoteException {
+            return super.onTransact(code, data, reply, flags);
+        }
+    }
+
     // Keep the concrete AOSP Stub$Proxy at the JNI boundary. A Java dynamic
     // proxy implements the interface, but is not a receiver for method IDs
     // obtained from that framework class.
-    private static final class PackageManagerBinder extends Binder {
+    private static final class PackageManagerBinder extends LocalServiceBinder {
         private static final String DESCRIPTOR = "android.content.pm.IPackageManager";
         private final Map<Integer, String> transactions = new HashMap<>();
         private volatile SigningAudit audit;
+        private final Object signingDetails;
         private Map<String, Integer> declaredFeatures;
         private final Object parsed;
         private final ApplicationInfo info;
@@ -1396,13 +1442,16 @@ public final class HostAppProcess {
                 throws Exception {
             this.permissions = permissions;
             this.parsed = parsed;
+            signingDetails = parsed.getClass().getField("mSigningDetails").get(parsed);
             this.info = info;
             // A null local interface makes Stub.asInterface use the ROM's Proxy.
             attachInterface(null, DESCRIPTOR);
             Class<?> stub = Class.forName(DESCRIPTOR + "$Stub");
             for (String name : new String[] { "getPackageInfo", "getPackageInfoVersioned",
                     "getApplicationInfo", "getActivityInfo", "getProviderInfo", "resolveContentProvider",
-                    "getPackageUid", "getPackagesForUid", "notifyDexLoad", "hasSystemFeature" }) {
+                    "getPackageUid", "getPackagesForUid", "notifyDexLoad", "hasSystemFeature",
+                    "hasSigningCertificate", "hasUidSigningCertificate", "checkSignatures",
+                    "checkUidSignatures" }) {
                 Field transaction = stub.getDeclaredField("TRANSACTION_" + name);
                 transaction.setAccessible(true);
                 transactions.put(transaction.getInt(null), name);
@@ -1500,6 +1549,56 @@ public final class HostAppProcess {
             }
         }
 
+        // ComputerEngine resolves signature queries by appId in the caller's user.
+        // This package service exposes one verified installation and no shared UIDs.
+        private Object signingDetailsFor(Object identity) {
+            boolean visible = identity instanceof Integer
+                    ? (Integer) identity % 100000 == info.uid % 100000
+                    : info.packageName.equals(identity);
+            return visible ? signingDetails : null;
+        }
+
+        // Use the ROM's verified PackageParser.SigningDetails, including its lineage
+        // and multi-signer rules. A missing platform method is a framework error.
+        private static boolean signingPredicate(Object details, String method, Class<?> parameter,
+                Object argument) {
+            try {
+                return (boolean) details.getClass().getMethod(method, parameter).invoke(details, argument);
+            } catch (InvocationTargetException failure) {
+                Throwable cause = failure.getCause();
+                if (cause instanceof RuntimeException) throw (RuntimeException) cause;
+                if (cause instanceof Error) throw (Error) cause;
+                throw new IllegalStateException("signing query failed: " + method, cause);
+            } catch (ReflectiveOperationException failure) {
+                throw new IllegalStateException("missing signing query: " + method, failure);
+            }
+        }
+
+        private boolean hasCertificate(Object identity, byte[] certificate, int type) {
+            Object details = signingDetailsFor(identity);
+            if (details == null) return false;
+            switch (type) {
+                case PackageManager.CERT_INPUT_RAW_X509:
+                    return signingPredicate(details, "hasCertificate", byte[].class, certificate);
+                case PackageManager.CERT_INPUT_SHA256:
+                    return signingPredicate(details, "hasSha256Certificate", byte[].class, certificate);
+                default:
+                    return false;
+            }
+        }
+
+        private int checkSignatures(Object first, Object second, int userId) {
+            if (userId < 0) throw new IllegalArgumentException("negative user ID");
+            if (userId != info.uid / 100000) {
+                throw new SecurityException("cross-user signature query");
+            }
+            Object left = signingDetailsFor(first);
+            Object right = signingDetailsFor(second);
+            if (left == null || right == null) return PackageManager.SIGNATURE_UNKNOWN_PACKAGE;
+            return signingPredicate(left, "signaturesMatchExactly", left.getClass(), right)
+                    ? PackageManager.SIGNATURE_MATCH : PackageManager.SIGNATURE_NO_MATCH;
+        }
+
         private ActivityInfo findActivity(ComponentName component, long flags, int userId) {
             if (component == null) return null;
             PackageInfo installed = packageInfo(component.getPackageName(),
@@ -1548,10 +1647,10 @@ public final class HostAppProcess {
         }
 
         @Override
-        protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
+        protected boolean dispatchTransaction(int code, Parcel data, Parcel reply, int flags)
                 throws RemoteException {
             if (code < IBinder.FIRST_CALL_TRANSACTION || code > IBinder.LAST_CALL_TRANSACTION) {
-                return super.onTransact(code, data, reply, flags);
+                return super.dispatchTransaction(code, data, reply, flags);
             }
             data.enforceInterface(DESCRIPTOR);
             String name = transactions.get(code);
@@ -1579,6 +1678,32 @@ public final class HostAppProcess {
                 reply.writeNoException();
                 reply.writeBoolean(available);
                 call.returned(available);
+                return true;
+            }
+            if (name.equals("hasSigningCertificate") || name.equals("hasUidSigningCertificate")) {
+                Object identity = name.equals("hasUidSigningCertificate") ? data.readInt() : data.readString();
+                byte[] certificate = data.createByteArray();
+                int type = data.readInt();
+                data.enforceNoDataAvail();
+                call.args(identity, certificate, type);
+                boolean present = hasCertificate(identity, certificate, type);
+                reply.writeNoException();
+                reply.writeBoolean(present);
+                call.returned(present);
+                return true;
+            }
+            if (name.equals("checkSignatures") || name.equals("checkUidSignatures")) {
+                boolean byUid = name.equals("checkUidSignatures");
+                Object first = byUid ? data.readInt() : data.readString();
+                Object second = byUid ? data.readInt() : data.readString();
+                int userId = byUid ? info.uid / 100000 : data.readInt();
+                data.enforceNoDataAvail();
+                if (byUid) call.args(first, second);
+                else call.args(first, second, userId);
+                int result = checkSignatures(first, second, userId);
+                reply.writeNoException();
+                reply.writeInt(result);
+                call.returned(result);
                 return true;
             }
             if (name.equals("getPackagesForUid")) {
@@ -2119,7 +2244,7 @@ public final class HostAppProcess {
     private static native boolean nativeBecomeContextManager(Binder contextObject);
 
     // The object that answers handle 0, as the service manager of a device does.
-    private static final class ServiceManagerBinder extends Binder {
+    private static final class ServiceManagerBinder extends LocalServiceBinder {
         private final Map<String, IBinder> services;
 
         ServiceManagerBinder(Map<String, IBinder> services) {
@@ -2127,7 +2252,7 @@ public final class HostAppProcess {
         }
 
         @Override
-        protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
+        protected boolean dispatchTransaction(int code, Parcel data, Parcel reply, int flags)
                 throws RemoteException {
             switch (code) {
                 case 1: // IServiceManager.getService
@@ -2170,7 +2295,7 @@ public final class HostAppProcess {
                     return true;
                 }
                 default:
-                    return super.onTransact(code, data, reply, flags);
+                    return super.dispatchTransaction(code, data, reply, flags);
             }
         }
     }

@@ -254,6 +254,12 @@ std::optional<int64_t> ProcessManager::signalChild(const GuestSignalSource &sour
 	// possible exec stop. Only finishClone publishes the wait status.
 	child.stopping = true;
 	child.stopped = false;
+	// A kill returning zero can also be a probe or refer to a zombie.
+	// Record the transition only when stopping a live child.
+	const auto &parent = *owner_.impl_;
+	if (parent.config.monitor)
+		parent.config.monitor->record(parent.monitor_image, source.sender_pid, source.sender_tid,
+			"process", "child_signal", "stopping", signal, *source.target_pid);
 	scheduler.terminateBySignal(signal, source);
 	child.resume_cv.notify_all();
 	return 0;
@@ -430,6 +436,7 @@ int64_t ProcessManager::exec(threads::RuntimeThread &thread, const threads::Exec
 	config.process_group_id = config.process_group_id == 0 ? child->pid : config.process_group_id;
 	config.device.process_name = request.arguments[0];
 	config.device.executable_path = std::move(canonical_guest_path);
+	if (!config.exec_linker_config.empty()) config.linker_config = config.exec_linker_config;
 	config.run_module_initializers = true;
 	config.record_initial_svc_events = false;
 	{
@@ -492,6 +499,9 @@ int64_t ProcessManager::exec(threads::RuntimeThread &thread, const threads::Exec
 	image->impl_->tracer_pid.store(child->tracer_pid);
 	if (!config.trace_path.empty()) child->trace_paths.push_back(config.trace_path);
 	child->exec_images.push_back(std::move(image));
+	if (config.monitor)
+		config.monitor->record(owner_.impl_->monitor_image, config.pid, thread.tid, "process", "exec",
+			"preparing", child->pid, operation->image->impl_->monitor_image);
 	child->exec_workers.emplace_back([this, child, operation] {
 		finishExec(child, operation, operation->image->startExecutable(operation->host_path,
 			operation->arguments, operation->environment, [this, child, operation] {
@@ -713,6 +723,10 @@ void ProcessManager::finishExec(const std::shared_ptr<Child> &child,
 	const bool rejected = !result.ok() && !operation->entry_started;
 	if (rejected)
 	{
+		const auto &source = *owner_.impl_;
+		if (source.config.monitor)
+			source.config.monitor->record(source.monitor_image, source.config.pid, operation->thread->tid,
+				"process", "exec", "rejected", child->pid, operation->image->impl_->monitor_image);
 		// The candidate never became the active image. Destroy it outside
 		// both locks before the caller can retry, keeping only trace history.
 		std::unique_ptr<RuntimeInstance> retired;
