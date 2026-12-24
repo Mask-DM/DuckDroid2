@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import resource
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -20,11 +21,11 @@ import time
 from xml.etree import ElementTree
 
 
-def invoke_init(worker, libc, library, budget, *options):
+def invoke_init(worker, libc, library, budget, *options, preexec_fn=None):
     command = [worker, "--init-so", "--app", "org.duckdroid.deadline",
                "--rom-libc", libc, "--library", library, "--strict-jni",
                "--init-timeout-us", str(budget), *options]
-    return subprocess.run(command, capture_output=True, text=True, timeout=5)
+    return subprocess.run(command, capture_output=True, text=True, timeout=5, preexec_fn=preexec_fn)
 
 
 def run_worker(worker, libc, library, budget, *options, expected=1, invalid_option=None):
@@ -106,6 +107,52 @@ def check_init_monitor(worker, libc, library):
         phase, status, _ = run_worker(worker, libc, library, 250000, option, logs)
         assert (phase, status) == ("target.constructor", "timeout")
         assert len(list(logs.iterdir())) == 3 and first.read_bytes() == saved
+
+
+def check_instruction_output(worker, libc, library):
+    with tempfile.TemporaryDirectory(prefix="初始化 指令 ") as directory:
+        root = Path(directory)
+        args = worker, libc, library, 3000000
+        option = "--insn-trace"
+        for flags in ([option], [option, root] * 2, ["--insn-limit", "1"],
+                      [option, root, "--insn-limit", "0"], [option, root, "--insn-limit", "1000001"],
+                      [option, root, "--insn-offset", "0"], [option, root, "--insn-size", "12"],
+                      [option, root, "--insn-limit", "1", "--insn-limit", "2"],
+                      [option, root, "--insn-offset", "2", "--insn-size", "4"],
+                      [option, root, "--insn-offset", str(2**64-4), "--insn-size", "4"]):
+            run_worker(*args, *flags, expected=2, invalid_option="--insn-")
+        out = root / "out"
+        out.mkdir()
+        for flags in ([option, root], [option, out, "--filesystem-root", root]):
+            result = invoke_init(*args, *flags)
+            assert result.returncode == 1 and "--insn-trace" in result.stderr, result
+        assert not list(out.iterdir())
+        if "DUCKEMU_ENABLE_TRACE:BOOL=OFF" in (Path(worker).parent / "CMakeCache.txt").read_text():
+            result = invoke_init(*args, option, out)
+            assert result.returncode == 1 and "DUCKEMU_ENABLE_TRACE=ON" in result.stderr, result
+            return
+
+        # Each of the three fixture constructors makes one nanosleep syscall.
+        # Confirm these are visible before JNI_OnLoad and remain distinct from the SVC log.
+        svc = root / "calls.ktr"
+        _, _, output = run_worker(*args, option, out, "--trace", svc, expected=0)
+        assert "jni_on_load=0x00010006" in output and svc.stat().st_size
+        code = (out / "code.log").read_bytes()
+        notes = [json.loads(line.split(b"\t")[6]) for line in code.splitlines()]
+        assert sum(row.get("syscall") == "nanosleep" for row in notes) == 3
+        result = invoke_init(*args, option, out)
+        assert result.returncode == 1 and (out / "code.log").read_bytes() == code, result
+
+        # Trigger a real final flush failure without filling the host disk.
+        def restrict_output():
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (16, 16))
+
+        limited = root / "limited"
+        limited.mkdir()
+        result = invoke_init(*args, option, limited, preexec_fn=restrict_output)
+        assert result.returncode == 1 and "instruction trace output incomplete" in result.stderr, result
+        assert "initialized " not in result.stdout and (limited / "code.log").stat().st_size <= 16
 
 
 def check_bundled_runtime(worker, libc):
@@ -199,6 +246,7 @@ def check_worker(worker, libc, library, java_library):
             assert "art_state=deferred art_starts=0 art_requests=0" in output, output
 
     check_init_monitor(worker, libc, library)
+    check_instruction_output(worker, libc, library)
 
     # A silent child that ignores SIGTERM exercises both handshake paths
     # and forces the worker to reap it before returning its timeout.

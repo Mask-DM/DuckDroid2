@@ -95,6 +95,7 @@ void Usage()
 		"                      [--filesystem-write-root DIR] [--property-file PATH]\n"
 		"                      [--art-worker EXEC [--art-worker-arg ARG]...]\n"
 		"                      [--trace FILE] [--init-monitor DIR] [--wall-time-ns N] [--monotonic-time-ns N]\n"
+		"                      [--insn-trace EMPTY_DIR [--insn-limit N] [--insn-offset N --insn-size N]]\n"
 		"   or: duckemu_worker --installed-art BOOTCLASSPATH_FILE --apk-install FILE\n"
 		"                      --filesystem-root DIR ... --linker-config FILE --property-file FILE\n"
 		"                      [--init-so --library PATH_OR_NAME --rom-libc PATH [--art-on-demand] [--art-dex-only]]\n"
@@ -290,6 +291,8 @@ struct Arguments
 	uint64_t random_seed = 0;
 	std::string trace;
 	std::string init_monitor;
+	std::string insn_directory;
+	std::optional<uint64_t> insn_limit, insn_offset, insn_size;
 	std::string instance_exec;
 	uint32_t instances = 1;
 	uint64_t init_timeout_us = duckemu::runtime::Initialization::defaultTimeoutUs;
@@ -679,15 +682,28 @@ bool ParseArguments(int argc, char **argv, Arguments *arguments)
 			}
 			arguments->has_random_seed = true;
 		}
-		else if (argument == "--init-monitor")
+		else if (argument == "--init-monitor" || argument == "--insn-trace")
 		{
-			if (!arguments->init_monitor.empty() || index + 1 >= argc || !*argv[index + 1] ||
+			auto &dir = argument == "--init-monitor" ? arguments->init_monitor : arguments->insn_directory;
+			if (!dir.empty() || index + 1 >= argc || !*argv[index + 1] ||
 				std::string_view(argv[index + 1]).starts_with("--"))
 			{
-				std::fprintf(stderr, "worker: --init-monitor requires one directory and may only be given once\n");
+				std::fprintf(stderr, "worker: %s requires one directory and may only be given once\n",
+					argument.c_str());
 				return false;
 			}
-			arguments->init_monitor = argv[++index];
+			dir = argv[++index];
+		}
+		else if (argument == "--insn-limit" || argument == "--insn-offset" || argument == "--insn-size")
+		{
+			auto &field = argument == "--insn-limit" ? arguments->insn_limit :
+				argument == "--insn-offset" ? arguments->insn_offset : arguments->insn_size;
+			if (field || !TakeValue(argc, argv, &index, argument.c_str(), &value) || !ParseU64(value, &number))
+			{
+				std::fprintf(stderr, "worker: %s needs one unsigned decimal integer\n", argument.c_str());
+				return false;
+			}
+			field = number;
 		}
 		else if (argument == "--trace")
 		{
@@ -778,6 +794,26 @@ bool Validate(const Arguments &arguments)
 	{
 		std::fprintf(stderr, "worker: --init-monitor requires --init-so\n");
 		return false;
+	}
+	if (!arguments.insn_directory.empty() || arguments.insn_limit || arguments.insn_offset || arguments.insn_size)
+	{
+		if (arguments.insn_directory.empty() || !arguments.init_so_mode)
+		{
+			std::fprintf(stderr, "worker: instruction recording requires --init-so --insn-trace DIR\n");
+			return false;
+		}
+		if (arguments.insn_limit && (*arguments.insn_limit == 0 || *arguments.insn_limit > 1000000))
+		{
+			std::fprintf(stderr, "worker: --insn-limit must be in 1..1000000\n");
+			return false;
+		}
+		if (arguments.insn_offset.has_value() != arguments.insn_size.has_value() ||
+			(arguments.insn_size && (!*arguments.insn_size || *arguments.insn_size % 4 ||
+				*arguments.insn_offset % 4 || *arguments.insn_offset > UINT64_MAX - *arguments.insn_size)))
+		{
+			std::fprintf(stderr, "worker: provide --insn-offset and --insn-size together as a nonempty aligned range\n");
+			return false;
+		}
 	}
 	const bool installed = !arguments.installed_art.empty();
 	const bool exporting = !arguments.permission_export.empty();
@@ -1346,15 +1382,14 @@ bool ApplyApkInstall(Arguments &arguments)
 	}
 }
 
-bool OpenInitMonitor(Arguments &args)
+bool ResolveOutputDirectory(const Arguments &args, const char *option, std::string &path)
 {
 	namespace fs = std::filesystem;
-	using duckemu::runtime::observer::RunMonitor;
 	std::error_code ec;
-	const auto directory = fs::canonical(args.init_monitor, ec);
+	const auto directory = fs::canonical(path, ec);
 	if (ec || !fs::is_directory(directory, ec))
 	{
-		std::fprintf(stderr, "worker: --init-monitor needs an existing directory\n");
+		std::fprintf(stderr, "worker: %s needs an existing directory\n", option);
 		return false;
 	}
 	auto outside = [&](const std::string &root) {
@@ -1364,10 +1399,18 @@ bool OpenInitMonitor(Arguments &args)
 	if ((!args.filesystem_write_root.empty() && !outside(args.filesystem_write_root)) ||
 		!std::all_of(args.filesystem_roots.begin(), args.filesystem_roots.end(), outside))
 	{
-		std::fprintf(stderr, "worker: --init-monitor must be outside all resolved guest filesystem roots\n");
+		std::fprintf(stderr, "worker: %s must be outside all resolved guest filesystem roots\n", option);
 		return false;
 	}
-	args.monitor = RunMonitor::create(directory.string(), RunMonitor::Owner::Init);
+	path = directory.string();
+	return true;
+}
+
+bool OpenInitMonitor(Arguments &args)
+{
+	using duckemu::runtime::observer::RunMonitor;
+	if (!ResolveOutputDirectory(args, "--init-monitor", args.init_monitor)) return false;
+	args.monitor = RunMonitor::create(args.init_monitor, RunMonitor::Owner::Init);
 	if (!args.monitor)
 	{
 		std::fprintf(stderr, "worker: cannot create --init-monitor file\n");
@@ -1440,6 +1483,14 @@ int RunInstance(const Arguments &arguments)
 	if (arguments.has_random_seed)
 	{
 		config.app.random_seed = arguments.random_seed;
+	}
+	if (!arguments.insn_directory.empty())
+	{
+		auto &trace = config.insn_trace.emplace();
+		trace.directory = arguments.insn_directory;
+		trace.offset = arguments.insn_offset.value_or(0);
+		trace.size = arguments.insn_size.value_or(0);
+		if (arguments.insn_limit) trace.limit = *arguments.insn_limit;
 	}
 	config.trace_path = arguments.trace;
 	config.has_wall_time = arguments.has_wall_time;
@@ -1591,6 +1642,16 @@ int main(int argc, char **argv)
 	if (!arguments.permission_export.empty() && !ConfigureFrameworkArt(arguments, nullptr)) return 1;
 	if (!SelectBundledPlatform(arguments)) return 1;
 	if (!arguments.init_monitor.empty() && !OpenInitMonitor(arguments)) return 1;
+	if (!arguments.insn_directory.empty())
+	{
+		if (!ResolveOutputDirectory(arguments, "--insn-trace", arguments.insn_directory)) return 1;
+		std::error_code ec;
+		if (!std::filesystem::is_empty(arguments.insn_directory, ec) || ec)
+		{
+			std::fprintf(stderr, "worker: --insn-trace needs an empty directory\n");
+			return 1;
+		}
+	}
 	if (!arguments.supervisor_mode)
 	{
 		return RunInstance(arguments);

@@ -94,6 +94,110 @@ class DuckTest(unittest.TestCase):
                 self.assertEqual(error.exception.code, 2)
 
 
+class InstructionTraceTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.left = Path(tmp.name) / "左 边"
+        self.right = Path(tmp.name) / "right"
+        self.left.mkdir()
+        self.right.mkdir()
+
+    @staticmethod
+    def row(index=0, offset=0, asm="nop", writes="{}", *, base=0x1000, note="{}"):
+        return (f'{index:x}\t0x{base + offset:<12x}\t0x{offset:<8x}\t"{asm}"\t'
+                f'{"{}":<28}\t{writes:<28}\t{note}\n')
+
+    def report(self, *args, expected=0):
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            result = duck.main(["trace", *map(str, args)])
+        self.assertEqual(result, expected, stdout.getvalue())
+        report = json.loads(stdout.getvalue())
+        self.assertIs(report["ok"], expected == 0)
+        self.assertEqual(report["action"], "trace")
+        return report
+
+    def test_summary(self):
+        body = [(12, "b.ne #0x1008"), (8, "bic x0, x0, x1")] * 6
+        body += [(16, "blr x8"), (20, "cbz w3, #0x1018"), (24, "tbz w3, #0, #0x101c"),
+                 (28, "ret"), (32, ".word 0x12345678")]
+        note = json.dumps(dict(syscall="getpid", args=["0x0"] * 6))
+        data = "".join(self.row(i, off, asm) for i, (off, asm) in enumerate(body))
+        (self.left / "code.log").write_text(data + self.row(len(body), 36, "svc #0", note=note))
+        report = self.report("summary", self.left)
+        self.assertEqual(report["instructions"], 18)
+        self.assertEqual(report["unique_offsets"], 8)
+        self.assertEqual(report["branches"], 10)
+        self.assertEqual(report["hot_offsets"][:2], [dict(offset="0x8", count=6), dict(offset="0xc", count=6)])
+        self.assertEqual(report["hot_branches"][0], dict(offset="0xc", count=6))
+
+    def test_offset_and_length(self):
+        left, right = self.left / "code.log", self.right / "code.log"
+        left.write_text(self.row() + self.row(1, 4))
+        right.write_text(self.row(base=0x2000) + self.row(1, 4, base=0x2000))
+        same = self.report("diff", self.left, self.right)
+        self.assertTrue(same["equal"])
+        self.assertIsNone(same["first_difference"])
+        right.write_text(self.row() + self.row(1, 8) + self.row(2, 12))
+        result = self.report("diff", self.left, self.right)
+        self.assertFalse(result["equal"])
+        self.assertEqual((result["left_instructions"], result["right_instructions"]), (2, 3))
+        self.assertEqual(result["first_difference"], dict(index=1, kind="offset", left_offset="0x4",
+                                                        right_offset="0x8"))
+        right.write_text(self.row())
+        for a, b, x, y in ((self.left, self.right, "0x4", None), (self.right, self.left, None, "0x4")):
+            report = self.report("diff", a, b, "--writes")
+            self.assertEqual(report["first_difference"], dict(index=1, kind="length", left_offset=x, right_offset=y))
+
+    def test_register_writes(self):
+        (self.left / "code.log").write_text(self.row(writes='{"X0":"0x7101","W1":"0x1","SP":"0x0"}'))
+        (self.right / "code.log").write_text(self.row(writes='{"W1":"0x01","X0":"0x7102"}'))
+        args = ("diff", self.left, self.right)
+        self.assertTrue(self.report(*args)["equal"])
+        self.assertTrue(self.report(*args, "--register", "w1")["equal"])
+        result = self.report(*args, "--register", "W1", "--register", "x0")
+        self.assertEqual(result["first_difference"], dict(index=0, kind="writes", left_offset="0x0",
+                                                        right_offset="0x0", registers=["X0"]))
+        result = self.report(*args, "--writes")
+        self.assertEqual(result["first_difference"]["registers"], ["SP", "X0"])
+        self.assertNotIn("0x7101", json.dumps(result))
+
+    def test_bad_input(self):
+        self.report("summary", self.left, expected=1)
+        good = self.row()
+        for bad in ("", good[:-1], good + "\n", good + self.row(2), good + self.row(1, 4, base=0x2000),
+                    self.row(offset=3), good.replace("\t", " ", 1), self.row(asm=""), self.row(asm="a" * 4096),
+                    self.row(writes='{"W1":"0x100000000"}'), self.row(writes='{"X1":"0x1","X1":"0x1"}'),
+                    self.row(writes='{"Q0":"0x0"}'), self.row(writes="[]"), self.row(note="{")):
+            with self.subTest(length=len(bad)):
+                (self.left / "code.log").write_text(bad)
+                self.assertIn("code.log", self.report("summary", self.left, expected=1)["error"])
+
+    def test_validate_past_difference(self):
+        (self.left / "code.log").write_text(self.row())
+        for data in ("", self.row(offset=8) + self.row(1) + "truncated"):
+            (self.right / "code.log").write_text(data)
+            self.report("diff", self.left, self.right, expected=1)
+
+    def test_bounded_summary(self):
+        from unittest.mock import patch
+        data = "".join(self.row(i, 4 * i) for i in range(20))
+        for path in (self.left, self.right):
+            (path / "code.log").write_text(data)
+        self.assertEqual(len(self.report("summary", self.left)["hot_offsets"]), 10)
+        with patch("insn_report._MAX_OFFSETS", 19):
+            self.report("summary", self.left, expected=1)
+            self.assertTrue(self.report("diff", self.left, self.right)["equal"])
+
+    def test_usage(self):
+        for flags in (["--register", "Q0"], ["--writes", "--register", "X0"]):
+            with self.subTest(flags=flags), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as error:
+                    duck.arguments(["trace", "diff", "left", "right", *flags])
+                self.assertEqual(error.exception.code, 2)
+
+
 class ExitDiagnosticsTest(unittest.TestCase):
     # Shortened monitor stream. Keep the child stop separate from the main
     # group stop, which can precede the sender's syscall completion.

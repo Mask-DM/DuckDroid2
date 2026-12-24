@@ -371,6 +371,15 @@ class FileInsnTrace final : public InsnTraceSink
 		}
 	}
 
+	bool finish() override
+	{
+		// Close every channel even when an earlier flush failed.
+		bool ok = true;
+		for (auto *file : { code_.get(), bl_.get(), rw_.get(), threads_.get() })
+			if (!file->close()) ok = false;
+		return ok;
+	}
+
 	void onInstruction(void *engine_pointer, uint64_t engine_id, uint32_t tid, uint64_t address) override
 	{
 		auto *engine = static_cast<uc_engine *>(engine_pointer);
@@ -542,7 +551,7 @@ class FileInsnTrace final : public InsnTraceSink
 		}
 	}
 
-	void onRunEnd(void *engine_pointer, uint64_t engine_id) override
+	bool onRunEnd(void *engine_pointer, uint64_t engine_id) override
 	{
 		flushPending(static_cast<uc_engine *>(engine_pointer), engine_id);
 		auto state = states_.find(engine_id);
@@ -550,6 +559,7 @@ class FileInsnTrace final : public InsnTraceSink
 		{
 			state->second.current.valid = false;
 		}
+		return !max_instructions_ || next_line_ < max_instructions_;
 	}
 
     private:
@@ -809,22 +819,22 @@ Result<std::unique_ptr<InsnTraceSink> > createInsnTrace(
 	}
 
 	const std::string base = options.directory;
-	auto code = BufferedFile::open(base + "/code.log");
+	auto code = BufferedFile::open(base + "/code.log", options.exclusive_files);
 	if (!code.ok())
 	{
 		return code.error();
 	}
-	auto bl = BufferedFile::open(base + "/bl.log");
+	auto bl = BufferedFile::open(base + "/bl.log", options.exclusive_files);
 	if (!bl.ok())
 	{
 		return bl.error();
 	}
-	auto rw = BufferedFile::open(base + "/rw.log");
+	auto rw = BufferedFile::open(base + "/rw.log", options.exclusive_files);
 	if (!rw.ok())
 	{
 		return rw.error();
 	}
-	auto threads = BufferedFile::open(base + "/threads.tsv");
+	auto threads = BufferedFile::open(base + "/threads.tsv", options.exclusive_files);
 	if (!threads.ok())
 	{
 		return threads.error();

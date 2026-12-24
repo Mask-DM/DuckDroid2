@@ -41,6 +41,18 @@ struct InsnTraceOptions
 	// thread's first in-range instruction instead of the call being traced.
 	// Normally the registered native's entry ("lookupRegisteredNative").
 	GuestVA arm_address;
+	// The case runner owns a fresh directory. Never replace an existing output.
+	bool exclusive_files = false;
+};
+
+// One target library, from immediately before constructors through JNI_OnLoad.
+// Offset is relative to its load base. Zero size selects the whole module.
+struct ModuleInsnTrace
+{
+	std::string directory;
+	uint64_t offset = 0;
+	uint64_t size = 0;
+	uint64_t limit = 10000;
 };
 
 // The engine-facing half of the trace. Implemented by the file sink when
@@ -55,6 +67,7 @@ class InsnTraceSink
 {
     public:
 	virtual ~InsnTraceSink() = default;
+	virtual bool finish() = 0;
 
 	// `engine` is the uc_engine* used for register reads; `engine_id` is a
 	// stable per-engine key (pointers can be reused after an engine dies).
@@ -66,7 +79,9 @@ class InsnTraceSink
 		uint64_t address,
 		uint64_t size,
 		uint64_t value) = 0;
-	virtual void onRunEnd(void *engine, uint64_t engine_id) = 0;
+	// False once the global instruction budget is exhausted. Each engine can
+	// then retire its own hooks on return from the outermost emulation call.
+	virtual bool onRunEnd(void *engine, uint64_t engine_id) = 0;
 };
 
 // Opens code.log / bl.log / rw.log / threads.tsv under options.directory and

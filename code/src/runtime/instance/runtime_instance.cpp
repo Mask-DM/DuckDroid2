@@ -1338,6 +1338,47 @@ Result<RuntimeInstance::LibraryLoadInfo> RuntimeInstance::loadLibraryWithInfo(st
 	return loadModule(path, {}, &progress);
 }
 
+Result<RuntimeInstance::LibraryLoadInfo> RuntimeInstance::loadLibraryWithTrace(std::string_view path,
+	const observer::ModuleInsnTrace &trace)
+{
+	if (!trace.limit || trace.directory.empty() || trace.offset % 4 || trace.size % 4 ||
+		(!trace.size && trace.offset))
+		return Error{ ErrorCode::InvalidArgument, "invalid module instruction trace options" };
+
+	bool started = false;
+	auto loaded = loadModule(path, [&](uint64_t handle) -> Result<void> {
+		auto range = moduleRange(handle);
+		if (!range.ok()) return range.error();
+		const auto [base, span] = range.value();
+		if (trace.offset >= span || trace.size > span - trace.offset ||
+			base.value() > UINT64_MAX - trace.offset)
+			return Error{ ErrorCode::InvalidArgument, "instruction trace range exceeds target module" };
+		observer::InsnTraceOptions options;
+		options.begin = base + trace.offset;
+		options.size = trace.size ? trace.size : span;
+		options.directory = trace.directory;
+		options.max_instructions = trace.limit;
+		options.exclusive_files = true;
+		// loadModule owns the scheduler execution lock here. startInsnTrace()
+		// on RuntimeInstance would acquire the same lock a second time.
+		auto result = impl_->backend->startInsnTrace(options, impl_->memory,
+			impl_->modules->registry(), impl_->thunks.get());
+		started = result.ok();
+		return result;
+	});
+	if (started)
+	{
+		auto execution = impl_->scheduler->lockExecution();
+		if (!impl_->backend->stopInsnTrace())
+		{
+			std::string message = "instruction trace output incomplete";
+			if (!loaded.ok()) message += ": " + loaded.error().message;
+			return Error{ ErrorCode::Internal, std::move(message) };
+		}
+	}
+	return loaded;
+}
+
 Result<RuntimeInstance::LibraryLoadInfo> RuntimeInstance::loadModule(std::string_view path,
 	const ModuleLoadHook &before_initializers, LibraryLoadProgress *progress)
 {

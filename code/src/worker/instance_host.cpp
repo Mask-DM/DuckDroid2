@@ -341,7 +341,9 @@ int run_library_init(const InstanceHostConfig &config, bool strict_jni)
 	}
 
 	progress("target", "path", config.app.library.c_str());
-	auto target = instance.loadLibraryWithInfo(config.app.library);
+	auto target = config.insn_trace
+		? instance.loadLibraryWithTrace(config.app.library, *config.insn_trace)
+		: instance.loadLibraryWithInfo(config.app.library);
 	if (!target.ok())
 	{
 		return finish(&target.error());

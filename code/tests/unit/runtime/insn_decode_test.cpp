@@ -122,6 +122,28 @@ int main() {
     expectRead(*ret, InsnReg::Lr);
     CHECK_EQ(ret->write_count, 0);
 
+    // CMP, CMN and TST discard the arithmetic result. All GPR operands
+    // are inputs, including operand zero in the disassembled aliases.
+    auto compare = [&](uint32_t word, InsnReg first, InsnReg second = InsnReg::None) {
+        const InsnInfo* info = decoder.decode(0x1040, word);
+        CHECK(info != nullptr);
+        expectRead(*info, first);
+        if (second != InsnReg::None) expectRead(*info, second);
+        CHECK_EQ(info->read_count, second == InsnReg::None ? 1 : 2);
+        CHECK_EQ(info->write_count, 0);
+    };
+    compare(0xeb0600bf, InsnReg::X5, InsnReg::X6);  // cmp x5, x6
+    compare(0x71001c9f, InsnReg::W4);               // cmp w4, #7
+    compare(0x2b07007f, InsnReg::W3, InsnReg::W7);  // cmn w3, w7
+    compare(0xea09011f, InsnReg::X8, InsnReg::X9);  // tst x8, x9
+    // subs x2, x5, x6 keeps a real destination.
+    const InsnInfo* subs = decoder.decode(0x1044, 0xeb0600a2);
+    expectRead(*subs, InsnReg::X5);
+    expectRead(*subs, InsnReg::X6);
+    expectWrite(*subs, InsnReg::X2);
+    CHECK_EQ(subs->read_count, 2);
+    CHECK_EQ(subs->write_count, 1);
+
     // The cache is keyed by address and re-decodes when the word changes (SMC).
     const InsnInfo* nop = decoder.decode(0x2000, 0xd503201f);
     CHECK(nop->text == "nop");

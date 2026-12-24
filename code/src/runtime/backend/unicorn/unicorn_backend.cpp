@@ -548,23 +548,25 @@ Result<void> UnicornBackend::startInsnTrace(const observer::InsnTraceOptions &op
 	return {};
 }
 
-void UnicornBackend::stopInsnTrace()
+bool UnicornBackend::stopInsnTrace()
 {
 	if (inHookCallback())
 	{
 		DUCKEMU_ERROR("cannot stop an instruction trace from inside a hook callback");
-		return;
+		return false;
 	}
 	if (!trace_active_ && !trace_sink_)
 	{
-		return;
+		return true;
 	}
 	trace_active_ = false;
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		for (auto &entry : engine_states_) removeTrace(*entry.second);
 	}
+	const bool ok = !trace_sink_ || trace_sink_->finish();
 	trace_sink_.reset();
+	return ok;
 }
 
 bool UnicornBackend::insnTraceActive() const noexcept
@@ -682,9 +684,11 @@ void UnicornBackend::dispatchRunEnd(EngineState &state, uc_engine *uc)
 		std::lock_guard<std::mutex> lock(mutex_);
 		flushGuestCodeWritesLocked(state);
 	}
-	if (trace_sink_)
+	if (trace_sink_ && state.trace_code_hook && !trace_sink_->onRunEnd(uc, state.id))
 	{
-		trace_sink_->onRunEnd(uc, state.id);
+		// Stop the global memory callbacks on this CPU at a safe boundary.
+		// Keep the sink open for pending records on the other CPUs.
+		removeTrace(state);
 	}
 	// A guest syscall may have created W+X memory; install the SMC write hook
 	// now that uc_emu_start has returned (adding hooks mid-run is not safe).

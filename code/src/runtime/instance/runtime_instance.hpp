@@ -242,6 +242,8 @@ class RuntimeInstance
 		std::optional<int32_t> on_load_result;
 	};
 	Result<LibraryLoadInfo> loadLibraryWithInfo(std::string_view path);
+	// Trace only this load. Stops and checks all output streams on success or failure.
+	Result<LibraryLoadInfo> loadLibraryWithTrace(std::string_view path, const observer::ModuleInsnTrace &trace);
 	// Caller-owned output is reset on entry and also valid on error.
 	Result<LibraryLoadInfo> loadLibraryWithInfo(std::string_view path, LibraryLoadProgress &progress);
 

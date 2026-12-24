@@ -9,6 +9,40 @@ import sys
 import tempfile
 import unittest
 
+import case_runner
+
+
+class InstructionTraceTest(unittest.TestCase):
+    def test_ranges(self):
+        for options in ({}, dict(limit=1), dict(limit=1_000_000, offset=0, size=4)):
+            case_runner.validate_insn_trace(options)
+        for options in (None, False, [], dict(path="elsewhere"), dict(limit=True), dict(limit=0),
+                        dict(limit=1_000_001), dict(limit=1.5), dict(offset=4), dict(size=4),
+                        dict(offset=False, size=4), dict(offset=0, size="4"), dict(offset=-4, size=4),
+                        dict(offset=2, size=4), dict(offset=0, size=0), dict(offset=0, size=6),
+                        dict(offset=(1 << 64) - 4, size=4)):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, "insn_trace"):
+                case_runner.validate_insn_trace(options)
+
+    def test_incomplete_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            for name in ("code.log", "rw.log", "threads.tsv"):
+                (folder / name).touch()
+            with self.assertRaisesRegex(RuntimeError, "bl.log"):
+                case_runner.read_insn_trace(folder, dict(limit=1))
+            (folder / "bl.log").touch()
+            (folder / "threads.tsv").write_bytes(b"0\t0x1\n")
+            with self.assertRaisesRegex(RuntimeError, "disagree"):
+                case_runner.read_insn_trace(folder, dict(limit=1))
+            code = folder / "code.log"
+            code.write_bytes(b"0\t0x100\t0x0\t\"nop\"\t{}\t{}\t")
+            with self.assertRaisesRegex(RuntimeError, "Incomplete"):
+                case_runner.read_insn_trace(folder, dict(limit=1))
+            code.write_bytes((code.read_bytes() + b"\n") * 2)
+            with self.assertRaisesRegex(RuntimeError, "exceeds"):
+                case_runner.read_insn_trace(folder, dict(limit=1))
+
 
 class CaseTest(unittest.TestCase):
     @classmethod
@@ -169,6 +203,7 @@ class CaseTest(unittest.TestCase):
         item = ["org/example/Item", "label", ""]
         for extra in (dict(timeout=True), dict(immutable_roots=True), dict(jni_trace="false"),
                       dict(state_dirs=["../outside"]), dict(verified_archive="fixture.dex"),
+                      dict(insn_trace={"directory": "../outside"}), dict(insn_trace={"size": 4}),
                       dict(dex_loader="fixture.dex", dex_strings=[item, item]),
                       dict(dex_loader="fixture.dex", dex_strings=[["bad.name", "f", "s"]])):
             path.write_text(json.dumps(dict(data, **extra)), encoding="utf-8")
@@ -186,6 +221,8 @@ class CaseTest(unittest.TestCase):
             self.assertEqual(run.resolve().parent, case / "runs")
             self.assertNotIn(run, runs)
             self.assertTrue((run / "state").is_dir())
+            self.assertFalse((run / "insn").exists())
+            self.assertNotIn("insn_trace", report)
             self.assertTrue((run / "stderr.log").is_file())
             stdout = (run / "stdout.log").read_text(encoding="utf-8")
             self.assertIn("initialized ", stdout)
@@ -198,6 +235,73 @@ class CaseTest(unittest.TestCase):
             self.assertIs(json.loads(runs[run])["ok"], True)
         for run, saved in runs.items():
             self.assertEqual((run / "result.json").read_bytes(), saved)
+
+    def test_instruction_trace(self):
+        case = self.new("指令 记录", "--demo")
+        manifest = case / "case.json"
+        settings = json.loads(manifest.read_bytes())
+
+        def run(options, expected=0):
+            manifest.write_text(json.dumps(dict(settings, insn_trace=options)), encoding="utf-8")
+            self.cli(case, "check")
+            report = self.cli(case, "run", expected=expected)
+            folder = Path(report["run_dir"])
+            saved = json.loads((folder / "result.json").read_bytes())
+            trace = report["insn_trace"]
+            self.assertEqual(trace, saved["insn_trace"])
+            self.assertEqual(Path(trace["path"]), folder / "insn/code.log")
+            self.assertEqual(trace["limit"], options.get("limit", 10_000))
+            monitor = (folder / "monitor").stat()
+            insn = (folder / "insn").stat()
+            self.assertEqual((insn.st_mode, insn.st_uid, insn.st_gid),
+                             (monitor.st_mode, monitor.st_uid, monitor.st_gid))
+            return report
+
+        cache = (DUCK.parent / "CMakeCache.txt").read_text(encoding="utf-8")
+        if "DUCKEMU_ENABLE_TRACE:BOOL=OFF" in cache:
+            report = run({}, expected=1)
+            self.assertNotEqual(report["worker_exit"], 0)
+            self.assertIn("DUCKEMU_ENABLE_TRACE=ON", (Path(report["run_dir"]) / "stderr.log").read_text())
+            return
+
+        # OptionalFeature lives in the second DEX. Without it JNI_OnLoad still
+        # returns JNI 1.6, while strict validation must reject the run.
+        library = DUCK.parent / "tests/so-runtime/libjni_optional_class.so"
+        dex = Path(__file__).resolve().parents[1] / "tests/fixtures/dex/multidex.zip"
+        for source in (library, dex):
+            shutil.copyfile(source, case / "inputs" / source.name)
+        settings.update(library=library.name, dex_loader=dex.name)
+        capped = run(dict(limit=2))
+        self.assertEqual(capped["jni_registered"], 2)
+        self.assertEqual(capped["jni_diagnostics"], 0)
+        trace = capped["insn_trace"]
+        self.assertEqual(trace["lines"], 2)
+        self.assertTrue(trace["has_records"] and trace["limit_reached"])
+        code = Path(trace["path"])
+        first, _ = code.read_bytes().splitlines()
+        offset = int(first.split(b"\t")[2], 16)
+        selected = run(dict(offset=offset, size=4))["insn_trace"]
+        self.assertTrue(selected["has_records"])
+        self.assertFalse(selected["limit_reached"])
+        rows = Path(selected["path"]).read_bytes().splitlines()
+        self.assertEqual(len(rows), selected["lines"])
+        self.assertEqual({int(row.split(b"\t")[2], 16) for row in rows}, {offset})
+
+        # The first ELF header word belongs to the SO but cannot execute.
+        empty = run(dict(offset=0, size=4))["insn_trace"]
+        self.assertEqual(empty["lines"], 0)
+        self.assertFalse(empty["has_records"] or empty["limit_reached"])
+        outside = run(dict(offset=1 << 40, size=4), expected=1)
+        self.assertNotEqual(outside["worker_exit"], 0)
+        self.assertIn("error", outside["insn_trace"])
+        self.assertNotIn("lines", outside["insn_trace"])
+
+        del settings["dex_loader"]
+        rejected = run({}, expected=1)
+        self.assertEqual(rejected["jni_on_load"], "0x00010006")
+        self.assertGreater(rejected["jni_diagnostics"], 0)
+        self.assertTrue(rejected["insn_trace"]["has_records"])
+        self.assertEqual(self.cli(case, "status")["result"]["insn_trace"], rejected["insn_trace"])
 
     def test_remove_preview_and_confirm(self):
         case = self.new("删除 这一例")

@@ -141,6 +141,13 @@ void decodeInto(InsnInfo &out, const cs_insn &insn)
 		if (op.type == ARM64_OP_REG)
 		{
 			const InsnReg reg = mapRegister(op.reg);
+			// In these aliases the destination is the zero register. Capstone
+			// 5 can assign its write access to the first displayed source.
+			if (insn.id == ARM64_INS_CMP || insn.id == ARM64_INS_CMN || insn.id == ARM64_INS_TST)
+			{
+				addReg(out.reads, out.read_count, reg);
+				continue;
+			}
 			if ((op.access & CS_AC_READ) != 0)
 			{
 				addReg(out.reads, out.read_count, reg);

@@ -135,7 +135,10 @@ def create(path, demo, cli):
             "不要启动 APK、模拟器或额外服务，不伪造对象、返回值或方法体。\n"
             "3. 依次执行 `" + command + " check` 和 `" + command + " run`。"
             "每次只改一个条件。保留 runs/ 中的原始记录，结论写入 reports/。\n"
-            "4. 分开记录 JNI_OnLoad 返回、严格验收、后续调用和未验证项。"
+            "4. 需要指令记录时，在支持跟踪的套件上按需设置 insn_trace 和条数上限。"
+            "用同一 duck.py 的 trace summary 或 trace diff 读取 runs/本次时间戳/insn，"
+            "核对记录范围和上限，不提交原始轨迹。\n"
+            "5. 分开记录 JNI_OnLoad 返回、严格验收、后续调用和未验证项。"
             "发现框架缺陷时，在 reports/ 写中性复现条件和预期，明确获准后在独立源码会话修复。"
             "本工作区不改框架、构建、其他案例或共享数据，不提交私有材料，不自行删除案例。\n",
             encoding="utf-8")

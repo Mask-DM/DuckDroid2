@@ -17,7 +17,7 @@ namespace duckemu::runtime::observer
 class BufferedFile
 {
     public:
-	static Result<std::unique_ptr<BufferedFile> > open(std::string_view path);
+	static Result<std::unique_ptr<BufferedFile> > open(std::string_view path, bool exclusive = false);
 	~BufferedFile();
 
 	BufferedFile(const BufferedFile &) = delete;
@@ -28,7 +28,7 @@ class BufferedFile
 	void write(std::string_view text);
 	void write(const char *data, size_t size);
 	void flush();
-	void close();
+	bool close();
 
 	[[nodiscard]] bool ok() const noexcept
 	{

@@ -14,6 +14,7 @@
 #include "runtime/instance/initialization.hpp"
 #include "runtime/jni/envs/apk_context.hpp"
 #include "runtime/observer/run_monitor.hpp"
+#include "runtime/observer/trace/insn_trace.hpp"
 #include "runtime/vfs/runtime_vfs.hpp"
 #include "worker/app/app_plugin.hpp"
 
@@ -39,6 +40,7 @@ struct InstanceHostConfig
 	std::optional<std::string> verified_archive_path;
 	std::map<std::pair<std::string, std::string>, std::string> dex_strings;
 	std::string trace_path;
+	std::optional<runtime::observer::ModuleInsnTrace> insn_trace;
 	std::shared_ptr<runtime::observer::SvcTraceStatus> trace_status;
 	std::string linker_config;
 	bool mmap_immutable_roots = false;

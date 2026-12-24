@@ -21,10 +21,11 @@ BufferedFile::~BufferedFile()
 	close();
 }
 
-Result<std::unique_ptr<BufferedFile> > BufferedFile::open(std::string_view path)
+Result<std::unique_ptr<BufferedFile> > BufferedFile::open(std::string_view path, bool exclusive)
 {
 	const std::string file_path(path);
-	const int fd = ::open(file_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
+	const int flags = O_CREAT | O_WRONLY | O_CLOEXEC | (exclusive ? O_EXCL : O_TRUNC);
+	const int fd = ::open(file_path.c_str(), flags, exclusive ? 0600 : 0644);
 	if (fd < 0)
 	{
 		return Error{ ErrorCode::NotFound,
@@ -110,15 +111,15 @@ void BufferedFile::flush()
 	used_ = 0;
 }
 
-void BufferedFile::close()
+bool BufferedFile::close()
 {
-	if (fd_ < 0)
+	if (fd_ >= 0)
 	{
-		return;
+		flush();
+		if (::close(fd_) != 0) failed_ = true;
+		fd_ = -1;
 	}
-	flush();
-	(void)::close(fd_);
-	fd_ = -1;
+	return !failed_;
 }
 
 } // namespace duckemu::runtime::observer

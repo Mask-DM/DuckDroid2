@@ -15,7 +15,9 @@ FILES = ("library", "rom_libc", "dex_loader", "property_file", "bind_snapshot", 
 DIRECTORIES = ("library_paths", "filesystem_roots")
 OPTIONS = set(FILES + DIRECTORIES) | {
     "package", "timeout", "dex_strings", "dex_context", "state_dirs", "jni_trace", "immutable_roots",
+    "insn_trace",
 }
+DEFAULT_INSN_LIMIT = 10_000
 
 
 def digest(path):
@@ -45,6 +47,19 @@ def sequence(config, field):
     return values
 
 
+def validate_insn_trace(options):
+    if not isinstance(options, dict) or options.keys() - {"limit", "offset", "size"}:
+        raise ValueError("insn_trace must be an object with only limit, offset and size")
+    limit = options.get("limit", DEFAULT_INSN_LIMIT)
+    if type(limit) is not int or not 1 <= limit <= 1_000_000:
+        raise ValueError("insn_trace.limit must be an integer from 1 to 1000000")
+    if "offset" in options or "size" in options:
+        offset, size = options.get("offset"), options.get("size")
+        if (type(offset) is not int or type(size) is not int or offset < 0 or size <= 0
+                or offset % 4 or size % 4 or offset + size >= (1 << 64)):
+            raise ValueError("insn_trace requires a 4-byte aligned offset and positive size within uint64")
+
+
 def prepare(base, config, kit, shared):
     if extra := set(config) - OPTIONS:
         raise ValueError("Unknown fields in case.json: " + ", ".join(sorted(extra)))
@@ -57,6 +72,8 @@ def prepare(base, config, kit, shared):
     for flag in ("jni_trace", "immutable_roots"):
         if type(config.get(flag, False)) is not bool:
             raise ValueError(f"{flag} must be a boolean")
+    if "insn_trace" in config:
+        validate_insn_trace(config["insn_trace"])
     worker = kit / "duckemu_worker"
     platform = kit / "aosp15/userland/system/lib64"
     if not worker.is_file() or not os.access(worker, os.X_OK):
@@ -134,6 +151,28 @@ def prepare(base, config, kit, shared):
     return command, hashes
 
 
+def read_insn_trace(folder, trace):
+    if folder.is_symlink():
+        raise RuntimeError(f"Linked instruction trace directory: {folder}")
+    for name in ("code.log", "rw.log", "bl.log", "threads.tsv"):
+        path = folder / name
+        if path.is_symlink() or not path.is_file():
+            raise RuntimeError(f"Missing or invalid instruction trace output: {path}")
+    lines = 0
+    with (folder / "code.log").open("rb") as stream:
+        # The writer uses a 4096-byte buffer and seven tab-separated fields.
+        while line := stream.readline(4096):
+            if not line.endswith(b"\n") or line.count(b"\t") != 6:
+                raise RuntimeError("Incomplete instruction record in code.log")
+            lines += 1
+            if lines > trace["limit"]:
+                raise RuntimeError("Instruction trace exceeds its requested limit")
+    # threads.tsv records thread transitions, not one row per instruction.
+    if bool(lines) != bool((folder / "threads.tsv").stat().st_size):
+        raise RuntimeError("Instruction and thread trace outputs disagree")
+    trace.update(lines=lines, has_records=lines > 0, limit_reached=lines == trace["limit"])
+
+
 def summarize(folder, result):
     # The SO may return a valid JNI version before strict validation rejects the run.
     success_line = False
@@ -153,6 +192,16 @@ def summarize(folder, result):
                 row = line.rstrip().split("\t")
                 if len(row) >= 9 and row[0] == "init" and row[6:8] == ["init", "finish"]:
                     result["finish"] = row[8]
+    if "insn_trace" in result:
+        trace = result["insn_trace"]
+        try:
+            read_insn_trace(folder / "insn", trace)
+        except (OSError, RuntimeError) as error:
+            trace["error"] = str(error)[:512]
+            if result["worker_exit"] == 0:
+                raise
+        if result["worker_exit"] != 0 and not result.get("jni_diagnostics"):
+            raise RuntimeError(f"Worker failed with instruction tracing requested. See {folder / 'stderr.log'}")
     if result["worker_exit"] != 0 or not success_line or result.get("jni_diagnostics") != 0:
         raise RuntimeError(f"Worker did not pass strict initialization. See {folder / 'stderr.log'}")
     if result.get("finish") != "ok":
@@ -170,13 +219,25 @@ def run(runs, config, command, report, isolated_command, save):
     try:
         state, monitor = folder / "state", folder / "monitor"
         state.mkdir(mode=0o700)
-        monitor.mkdir(mode=0o700)
+        outputs = [monitor]
+        if "insn_trace" in config:
+            options = config["insn_trace"]
+            limit = options.get("limit", DEFAULT_INSN_LIMIT)
+            insn = folder / "insn"
+            outputs.append(insn)
+            command += ["--insn-trace", str(insn), "--insn-limit", str(limit)]
+            if "offset" in options:
+                command += ["--insn-offset", str(options["offset"]), "--insn-size", str(options["size"])]
+            result["insn_trace"] = dict(path=str(insn / "code.log"), limit=limit)
+        for output in outputs:
+            output.mkdir(mode=0o700)
         for directory in config.get("state_dirs", []):
             (state / directory).mkdir(parents=True, exist_ok=True)
         prefix = isolated_command(state)
         if os.geteuid() == 0:
             owner = state.stat()
-            os.chown(monitor, owner.st_uid, owner.st_gid)
+            for output in outputs:
+                os.chown(output, owner.st_uid, owner.st_gid)
         # Keep the worker and its descendants in one disposable PID namespace.
         prefix[1:1] = ["--pid", "--fork", "--kill-child=KILL"]
         if config.get("jni_trace"):

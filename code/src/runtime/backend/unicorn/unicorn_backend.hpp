@@ -64,7 +64,7 @@ class UnicornBackend final : public MapObserver, public CodeWriteNotifier
 		RuntimeMemory &memory,
 		const loader::ModuleRegistry &modules,
 		const ThunkTable *thunks);
-	void stopInsnTrace();
+	bool stopInsnTrace();
 	[[nodiscard]] bool insnTraceActive() const noexcept;
 
 	// Must be called before the engine is destroyed, while holding the instance

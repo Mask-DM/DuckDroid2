@@ -29,7 +29,7 @@ python3 -B "$KIT/duck.py" case run
 
 这个示例会实际加载并初始化 ARM64 `liblog.so`。输出应包含 `"ok": true` 和 `"jni_on_load": "absent"`。用自己的 SO 时省略 `--demo`，在新案例中放置输入并配置 `case.json`。每次运行保留一份独立记录。AI 分析任务从案例目录开始，框架开发从源码仓库开始。
 
-[按需补环境](docs/cases.md#怎样按需补环境) · [核对结果](docs/cases.md#如何读结果) · [保留或删除](docs/cases.md#保留或删除) · [框架维护](AGENTS.md)
+[按需补环境](docs/cases.md#怎样按需补环境) · [核对结果](docs/cases.md#如何读结果) · [跟踪和比较指令](docs/cases.md#跟踪和比较指令) · [保留或删除](docs/cases.md#保留或删除) · [框架维护](AGENTS.md)
 
 ## 选择入口
 

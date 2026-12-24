@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Manage standalone SO cases, run DEX methods, observe APKs or inspect KTR files."""
+"""Manage standalone SO cases, run DEX methods, observe APKs or inspect instruction and KTR traces."""
 
 import argparse
 import json
@@ -207,6 +207,13 @@ def execute(args, report):
             execute_case(args, report, HERE, isolated_command)
         finally:
             os.umask(mask)
+    elif args.action == "trace":
+        import insn_report
+        report["operation"] = args.operation
+        if args.operation == "summary":
+            report.update(insn_report.summary(args.directory))
+        else:
+            report.update(insn_report.compare(args.left, args.right, writes=args.writes, registers=args.register))
     elif args.action == "compare":
         from adb import compare
         args.out.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -274,6 +281,17 @@ def arguments(argv):
     apk.add_argument("--log-dir", type=Path, help="New directory for ART log and replies")
     apk.add_argument("--timeout", type=int, default=300, help="Worker or Android timeout in seconds")
     observe.add_options(apk)
+    trace = sub.add_parser("trace", help="Inspect offline ARM64 instruction logs")
+    commands = trace.add_subparsers(dest="operation", required=True)
+    summary = commands.add_parser("summary", help="Count instructions, branches and the ten hottest offsets")
+    summary.add_argument("directory", type=Path, help="Directory containing code.log")
+    diff = commands.add_parser("diff", help="Compare relative offsets in recorded order")
+    diff.add_argument("left", type=Path, help="First directory containing code.log")
+    diff.add_argument("right", type=Path, help="Second directory containing code.log")
+    values = diff.add_mutually_exclusive_group()
+    values.add_argument("--writes", action="store_true", help="Also compare all recorded register writes")
+    values.add_argument("--register", action="append", type=str.upper, default=[], metavar="NAME",
+                        help="Also compare writes to X0-X28, W0-W30, FP, LR or SP (repeatable)")
     for name, description in (("stats", "Summarize a KTR"), ("diff", "Compare two KTRs")):
         trace = sub.add_parser(name, help=description)
         trace.add_argument("input", type=Path)
@@ -283,6 +301,12 @@ def arguments(argv):
         trace.add_argument("--timeout", type=int, default=60)
     args = parser.parse_args(argv)
     if args.action == "case":
+        return args
+    if args.action == "trace":
+        if args.operation == "diff":
+            from insn_report import REGISTERS
+            if not set(args.register) <= REGISTERS:
+                parser.error("--register expects X0-X28, W0-W30, FP, LR or SP")
         return args
     if args.action == "compare":
         compare.validate(args, parser)

@@ -25,11 +25,13 @@ BUILD="$BASE/build-standalone"
 KIT="$BASE/standalone"
 ROOT="$BASE/cases"
 cmake -S "$SRC/code" -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DDUCKEMU_AOSP15_ROOT="$AOSP15_ROOT" -DDUCKEMU_BUILD_TESTS=ON
+  -DDUCKEMU_AOSP15_ROOT="$AOSP15_ROOT" -DDUCKEMU_BUILD_TESTS=ON -DDUCKEMU_ENABLE_TRACE=ON
 cmake --build "$BUILD" --parallel 4
 ctest --test-dir "$BUILD" --output-on-failure
 cmake --install "$BUILD" --component Standalone --prefix "$KIT"
 ```
+
+示例开启指令跟踪，需要 pkg-config 和 Capstone 5 或更高版本的开发文件。使用动态链接时，运行机器还需要匹配的共享库。省略 `-DDUCKEMU_ENABLE_TRACE=ON` 的全新构建默认关闭该功能，仍可使用普通初始化和离线分析。
 
 `BASE` 可换成自己可写的普通目录。安装只接受新目录。升级时先选择另一个版本目录并分别验证。`SHA256SUMS` 用于检查文件一致性，套件来源需由使用者确认。Worker 使用独立网络与 PID 命名空间。以 root 运行命令时，Worker 降权到 nobody，套件及任务目录的各级父目录须允许其通行，选中的只读文件须可读。普通账号需允许非特权用户命名空间。不要为解决权限问题放开私有主目录，也不要关闭隔离。
 
@@ -120,6 +122,27 @@ python3 -B "$DUCK" case status
 2. `jni_registered` 是累计数量，仍需核对每次注册的返回。`jni_diagnostics` 包括客体随后处理的异常。严格模式下非零会使验收失败，即使已经返回有效 JNI 版本。
 3. 核对监控同一来源的序号和 `init/finish`，缺少结束记录不能确认完整结束。初始化不覆盖后续方法调用。
 4. 把目的、输入来源、第一次偏差、单变量对照、结论及剩余问题写入 `reports/`。遇到通用框架缺陷，在另一个源码会话用可分发的最小用例验证。新套件先跑 demo，再用原案例对照。不要将案例复制进框架。
+
+## 跟踪和比较指令
+
+使用带跟踪的套件。在现有 `case.json` 顶层加入 `"insn_trace": {"limit": 2048}`。省略整个字段即关闭指令记录。使用空对象时默认记录 10000 条，`limit` 可取 1 至 1000000 的整数。缩小范围时，在对象内同时提供 `offset` 和 `size`，分别为相对目标模块基址的字节偏移和字节数。两者都按 4 字节对齐，偏移非负，长度为正。先用 `case check` 检查字段。构建能力和实际映射范围在 `case run` 时验证。
+
+```sh
+python3 -B "$DUCK" case check
+python3 -B "$DUCK" case run
+# 用两次实际生成的目录名替换这两个时间戳
+LEFT=runs/第一次时间戳/insn
+RIGHT=runs/第二次时间戳/insn
+python3 -B "$DUCK" trace summary "$LEFT"
+python3 -B "$DUCK" trace diff "$LEFT" "$RIGHT"
+python3 -B "$DUCK" trace diff "$LEFT" "$RIGHT" --register W0 --register X1
+```
+
+每次先看 `result.json` 的 Worker 结束状态，再看 `insn_trace` 的 `path`、`lines`、`has_records` 和 `limit_reached`。零条表示没有记录到所选范围内的指令。达到上限时只停止记录，客体继续执行。条数恰好等于上限也会设置 `limit_reached`，仅凭它无法确定还有多少条未记录。初始化失败时可能留下部分轨迹，文件写入失败或被强制中止时不能把文件视为完整记录。
+
+离线命令读取 `insn/code.log`，参数传它的父目录。`summary` 统计指令条数、不同偏移数和热点。`branches` 统计分支类指令的出现次数，包含调用和返回，条件分支即使没有跳转也会计入。最多统计 262144 个不同偏移。`diff` 按记录顺序对比模块内偏移，`--writes` 还对比所有已记录的寄存器写入，或用可重复的 `--register` 指定寄存器。`W0` 与 `X0` 区分。`first_difference.index` 从零开始，类别为 `offset`、`writes` 或 `length`。比较成功时退出码为 0，有无差异看 `equal`。空文件、格式错误、单行超过 4096 字节或读取失败返回 1，用法错误返回 2。
+
+比较前自行核对库摘要、跟踪范围、线程顺序和上限。工具不匹配线程，不校正寄存器里的指针，也不从相同偏移推断指令编码相同。只观察到了同一段前缀时，结论只覆盖这段前缀。原始记录可能含私有数据，留在当前案例。另有 `threads.tsv` 记录线程切换，`bl.log` 记录区间外调用，`rw.log` 记录访存快照。记录范围和文件语义详见源码仓库的 `docs/runtime-contract.md`。
 
 ## 保留或删除
 
