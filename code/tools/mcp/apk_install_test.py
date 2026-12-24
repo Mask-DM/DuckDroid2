@@ -20,6 +20,10 @@ from apk_install import (APPLICATION_UIDS, LIST_PAGE_SIZE, check_target, install
                          package_cache_key, stage_target)
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from jni_diagnostics import jni_requests
+
+
 PACKAGE = "org.duckdroid.installprobe"
 MEMBER = "lib/arm64-v8a/libinstallprobe.so"
 MULTIDEX = Path(__file__).resolve().parents[2] / "tests/fixtures/dex/multidex.zip"
@@ -323,62 +327,6 @@ def startup_diagnostics(lines, report):
             report["java_exception"] = outer
             if outer == "java.lang.reflect.InvocationTargetException" and (cause := field("java_cause", name)):
                 report["java_cause"] = cause
-
-
-def jni_requests(lines, report):
-    """Only accept the bounded worker summary between matching cleanup and final status."""
-    prefix = "init-so: jni_requests="
-    if len(lines) < 3 or not lines[-2].startswith(prefix) or any(line.startswith(prefix) for line in lines[:-2]):
-        return None
-    cleanup = (f"init-so: phase=cleanup after={report['phase']} elapsed_us={report['elapsed_us']} "
-               f"remaining_us={report['remaining_us']}")
-    payload = lines[-2][len(prefix):]
-    if cleanup not in lines[:-2] or len(payload) > 4096 or not payload.isascii():
-        return None
-
-    def unique(pairs):
-        result = dict(pairs)
-        if len(result) != len(pairs):
-            raise ValueError("duplicate JNI field")
-        return result
-
-    def unsigned(n, bits=64):
-        return type(n) is int and 0 <= n < 2**bits
-
-    try:
-        item = json.loads(payload, object_pairs_hook=unique)
-    except (ValueError, RecursionError):
-        return None
-    if not isinstance(item, dict) or item.keys() != {"total", "omitted", "entries"}:
-        return None
-    total, omitted, entries = item["total"], item["omitted"], item["entries"]
-    if not unsigned(total) or not unsigned(omitted) or not isinstance(entries, list):
-        return None
-    if len(entries) > 4 or len(entries) + omitted != total:
-        return None
-    if "jni" in report and report["jni"]["jni_diagnostics"] != str(total):
-        return None
-    limits = {"class": 128, "name": 96, "signature": 160, "reason": 48}
-    fields = set(limits) | {"kind", "slot", "tid", "operation", "loader_id", "truncated"}
-    for event in entries:
-        if not isinstance(event, dict) or event.keys() != fields:
-            return None
-        if event["kind"] not in ("missing-class", "missing-method", "missing-field",
-                                 "unsupported-function", "registration-failed", "class-resolution-failed"):
-            return None
-        if not unsigned(event["slot"], 32) or not unsigned(event["tid"], 32):
-            return None
-        if event["loader_id"] is not None and not unsigned(event["loader_id"]):
-            return None
-        if type(event["truncated"]) is not bool or not isinstance(event["operation"], str):
-            return None
-        if not re.fullmatch(r"[A-Za-z0-9_]{1,64}|\?", event["operation"]):
-            return None
-        for key, limit in limits.items():
-            value = event[key]
-            if not isinstance(value, str) or len(value) > limit or re.search(r"[\ud800-\udfff]", value):
-                return None
-    return item
 
 
 def initialization_report(tail):

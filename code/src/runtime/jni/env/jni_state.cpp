@@ -466,7 +466,26 @@ void JniState::publishUnsupported(uint32_t slot,
 
 int64_t JniState::invokeEnv(uint32_t slot, HostCallArgs &args)
 {
-	if (!world_->hasManagedCode()) return dispatchEnv(slot, args);
+	auto dispatch = [&]() {
+		if (!jniTraceEnabled()) return dispatchEnv(slot, args);
+		const auto pending = [&]() -> std::optional<bool> {
+			// A nested invocation may change the attachment table.
+			const auto it = env_slots_.find(args.thread_pointer);
+			if (it == env_slots_.end() || it->second.cell != args.x[0]) return std::nullopt;
+			return it->second.pending_exception != 0;
+		};
+		const auto before = pending();
+		const auto result = dispatchEnv(slot, args);
+		const auto after = pending();
+		if (before && after && (*before != *after || slot == JniSlotExceptionCheck ||
+			slot == JniSlotExceptionOccurred || slot == JniSlotExceptionClear || slot == JniSlotExceptionDescribe))
+		{
+			std::fprintf(stderr, "jni-exception tid=%u operation=%s before=%d after=%d\n",
+				args.tid, jniSlotName(slot), *before, *after);
+		}
+		return result;
+	};
+	if (!world_->hasManagedCode()) return dispatch();
 	// A callback can re-enter JNI with temporary objects only held on the
 	// suspended ART stack. Wait for the outer request to publish its result.
 	if (!env_depth_ && world_->needsManagedCollection(refs_.retirementCount()))
@@ -503,7 +522,7 @@ int64_t JniState::invokeEnv(uint32_t slot, HostCallArgs &args)
 				return invokeArtCallback(args, id, values);
 			});
 	}
-	return dispatchEnv(slot, args);
+	return dispatch();
 }
 
 Result<ManagedValue> JniState::invokeArtCallback(HostCallArgs &args, uint64_t method_id,
@@ -1333,7 +1352,16 @@ int64_t JniState::accessField(uint32_t slot, HostCallArgs &args)
 		reason = invalidReceiver(args.x[1], receiver, decoded.is_static);
 	else if (record->is_static != decoded.is_static) reason = "static-mismatch";
 	else if (record->kind != decoded.kind) reason = "type-mismatch";
-	else if (!world_->isAssignableFrom(record->class_object, target_class)) reason = "class-mismatch";
+	else if (!world_->isAssignableFrom(record->class_object, target_class))
+	{
+		reason = "class-mismatch";
+		if (jniTraceEnabled())
+		{
+			std::fprintf(stderr, "jni-field-type tid=%u operation=%s owner=%s receiver=%s\n",
+				args.tid, jniSlotName(slot), std::string(world_->descriptorOfClass(record->class_object)).c_str(),
+				std::string(world_->descriptorOfClass(target_class)).c_str());
+		}
+	}
 	if (reason)
 	{
 		publishMissing(observer::JniEventKind::MissingField, std::string(world_->descriptorOfClass(target_class)),

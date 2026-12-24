@@ -9,8 +9,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 
 import case_runner
+import jni_diagnostics
 
 
 class InstructionTraceTest(unittest.TestCase):
@@ -118,7 +120,7 @@ class CaseTest(unittest.TestCase):
         cls.parent.chmod(0o711)
         kit = cls.parent / "kit"
         kit.mkdir()
-        for name in ("duck.py", "case_workspace.py", "case_runner.py", "duckemu_worker"):
+        for name in ("duck.py", "case_workspace.py", "case_runner.py", "jni_diagnostics.py", "duckemu_worker"):
             shutil.copy2(DUCK.parent / name, kit / name)
         for name in ("aosp15/userland", "adb", "art", "trace_viewer", "mcp", ".agents/skills/duckdroid2-analysis"):
             shutil.copytree(DUCK.parent / name, kit / name)
@@ -323,6 +325,113 @@ class CaseTest(unittest.TestCase):
             self.assertIs(json.loads(runs[run])["ok"], True)
         for run, saved in runs.items():
             self.assertEqual((run / "result.json").read_bytes(), saved)
+
+    def test_jni_exception_trace(self):
+        case = self.new("异常跟踪", "--demo")
+        manifest = case / "case.json"
+        settings = json.loads(manifest.read_bytes())
+        library = DUCK.parent / "tests/so-runtime/libjni_optional_class.so"
+        shutil.copyfile(library, case / "inputs" / library.name)
+        # Only classes2.dex declares OptionalFeature. Use the real first
+        # DEX to exercise the loader's failed lookup and exception state.
+        source = Path(__file__).resolve().parents[1] / "tests/fixtures/dex/multidex.zip"
+        with zipfile.ZipFile(source) as archive:
+            (case / "inputs/classes.dex").write_bytes(archive.read("classes.dex"))
+        settings.update(library=library.name, dex_loader="classes.dex")
+        for trace in (False, True):
+            manifest.write_text(json.dumps(dict(settings, jni_trace=trace)), encoding="utf-8")
+            result = self.cli(case, "run", expected=1)
+            self.assertEqual(result["jni_on_load"], "0x00010006")
+            self.assertEqual(result["jni_registered"], 0)
+            self.assertEqual(result["jni_diagnostics"], 2)
+            log = (Path(result["run_dir"]) / "stderr.log").read_text()
+            events = [line for line in log.splitlines() if line.startswith("jni-exception ")]
+            self.assertEqual(events, [
+                "jni-exception tid=1 operation=FindClass before=0 after=1",
+                "jni-exception tid=1 operation=ExceptionClear before=1 after=0",
+                "jni-exception tid=1 operation=ExceptionClear before=0 after=0",
+            ] if trace else [])
+
+            saved = Path(result["run_dir"]) / "result.json"
+            before = saved.read_bytes()
+            report = self.cli(case, "jni", saved.parent.name)
+            self.assertFalse(report["run_ok"])
+            self.assertEqual(report["jni_diagnostics"], 2)
+            self.assertEqual([x["operation"] for x in report["groups"]], ["FindClass", "RegisterNatives"])
+            self.assertIs(report["exception_trace_observed"], trace)
+            self.assertEqual(len(report["exception_events"]), len(events))
+            self.assertEqual(saved.read_bytes(), before)
+
+    def test_jni_evidence_validation(self):
+        case = self.new("读取 已有记录", "--demo")
+        completed = self.cli(case, "run")
+        folder = Path(completed["run_dir"])
+        self.cli(case, "jni", expected=2)
+        args = ("jni", folder.name)
+        empty = self.cli(case, *args)
+        self.assertTrue(empty["run_ok"])
+        self.assertEqual(empty["groups"], [])
+        self.assertFalse(empty["exception_trace_observed"])
+        for invalid in ("../" + folder.name, "latest", "000", "runs/" + folder.name):
+            self.cli(case, "jni", invalid, expected=1)
+        link = case / "runs/20250101T000000.000001Z"
+        link.symlink_to(folder, target_is_directory=True)
+        self.cli(case, "jni", link.name, expected=1)
+        log = folder / "stderr.log"
+        data = log.read_bytes()
+        for broken in (b"", data[:-1], b"jni-exception tid=1 operation=ExceptionCheck before=? after=0\n" + data,
+                       b"jni: missing-class class=x name= signature= slot=6 tid=2\n" + data):
+            log.write_bytes(broken)
+            self.cli(case, *args, expected=1)
+        log.unlink()
+        log.symlink_to(folder / "stdout.log")
+        self.cli(case, *args, expected=1)
+
+    def test_jni_interrupted_initialization(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            result = dict(run_dir=temp, ok=False, finish="failed", worker_exit=1)
+            cleanup = "init-so: phase=cleanup after=target.JNI_OnLoad elapsed_us=12 remaining_us=34\n"
+            summary = 'init-so: jni_requests={"total":0,"entries":[],"omitted":0}\n'
+            end = ("init-so: phase=target.JNI_OnLoad error=guest execution failed status=failed "
+                   "elapsed_us=12 remaining_us=34 cleanup_us=5\n")
+            log = folder / "stderr.log"
+            log.write_text(cleanup + summary + end)
+            report = jni_diagnostics.jni_evidence(folder, result)
+            self.assertFalse(report["run_ok"])
+            self.assertEqual(report["phase"], "target.JNI_OnLoad")
+            self.assertIsNone(report["jni_on_load"])
+            self.assertEqual((report["count_source"], report["jni_diagnostics"]), ("jni_requests.total", 0))
+            for bad in (dict(ok=True, jni_diagnostics=0), dict(jni_diagnostics=1), dict(jni_diagnostics=False)):
+                with self.assertRaises(ValueError):
+                    jni_diagnostics.jni_evidence(folder, dict(result, **bad))
+            for bad in ("", summary, cleanup, summary + cleanup, cleanup + summary * 2,
+                        cleanup.replace("12", "11") + summary, cleanup + summary + "unrelated\n",
+                        cleanup + summary.replace("0", "true"), cleanup + summary.replace("0", "1", 1),
+                        cleanup + summary.replace('{"total"', '{"total":0,"total"')):
+                log.write_text(bad + end)
+                with self.assertRaises(ValueError):
+                    jni_diagnostics.jni_evidence(folder, result)
+
+    def test_jni_group_counts(self):
+        # Keep operation and reason in the key. A normal null result is not a failure.
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            field = ("jni: missing-field class=Example name=f signature=I slot=100 tid=2 "
+                     "operation=GetIntField reason=class-mismatch\n")
+            data = ("jni-call tid=2 Example.empty()Ljava/lang/Object;() = 0x0 returned_null=true\n"
+                    "jni-field-type tid=2 operation=GetIntField owner=Base receiver=Example\n")
+            data += field + field.replace("class-mismatch", "type-mismatch") + field
+            data += "init-so: phase=validate error=strict-jni status=failed elapsed_us=1 remaining_us=1 cleanup_us=1\n"
+            (folder / "stderr.log").write_text(data)
+            result = dict(run_dir=temp, ok=False, finish="failed", jni_diagnostics=3)
+            summary = jni_diagnostics.jni_evidence(folder, result)
+            a, b = summary["groups"]
+            self.assertEqual((a["count"], a["first_line"], a["last_line"], b["count"]), (2, 3, 5, 1))
+            self.assertEqual(summary["field_types"][0]["owner"], "Base")
+            for invalid in (dict(run_dir=temp + "/copy"), dict(jni_diagnostics=None), dict(finish="ok")):
+                with self.assertRaises(ValueError):
+                    jni_diagnostics.jni_evidence(folder, dict(result, **invalid))
 
     def test_instruction_trace(self):
         case = self.new("指令 记录", "--demo")

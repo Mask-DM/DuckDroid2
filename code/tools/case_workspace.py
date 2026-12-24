@@ -28,6 +28,8 @@ def add_parser(sub):
     actions.add_parser("check", help="Validate the current case without running it")
     actions.add_parser("run", help="Initialize the SO once in a fresh run directory")
     actions.add_parser("status", help="Show current case, latest recorded result and available analysis skill")
+    jni = actions.add_parser("jni", help="Summarize JNI diagnostics and observed exception states from one run")
+    jni.add_argument("run_id", help="Run directory name within this case, e.g. 20250101T120000.000000Z")
     remove = actions.add_parser("remove", help="From the task root, preview removal of one case")
     remove.add_argument("name")
     remove.add_argument("--confirm", help="Confirm the exact preview, including inputs and reports")
@@ -247,6 +249,13 @@ def execute(args, report, kit, isolated_command):
             return
         for name in DIRS:
             checked_dir(path / name)
+        if operation == "jni":
+            from jni_diagnostics import jni_evidence
+            if not re.fullmatch(r"[0-9]{8}T[0-9]{6}\.[0-9]{6}Z", args.run_id):
+                raise ValueError("Expected a run ID from the current case")
+            folder = checked_dir(path / "runs" / args.run_id)
+            report.update(jni_evidence(folder, read(folder / "result.json")))
+            return
         if operation == "status":
             runs = sorted((path / "runs").iterdir())
             report.update(runs=len(runs), latest=None)

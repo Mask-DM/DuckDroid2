@@ -400,6 +400,7 @@ JNI 方法 ID 可以由本地对象和同类的 ART 对象共用。JavaWorld 根
 - `GetMethodID` 和 `GetFieldID` 读取类型、签名和静态标志。`RegisterNatives` 对 DEX 成员要求匹配名称、完整签名及 `ACC_NATIVE`，并保留已取得的方法 ID。声明不会执行 Java 方法、运行类初始化、构造对象或生成字段值。调用无实现的方法有 JNI 诊断，读取或写入这类字段及分配对象会报告 `Unsupported`。
 - `dex_files` 按加载器累加成功校验过的 DEX 条目数，`dex_classes`、`boot_api_classes` 统计引入当前地址空间的两类声明。计数通过 `JavaUsage`、Worker 初始化结果和适用的 MCP `include_java` 返回。`imported_classes` 继续表示 ART 引入的类。`DUCKEMU_JNI_TRACE=1` 在每次成功注册后输出 `jni-bind`、线程号和请求签名。注册数量不能证明特定方法已成功执行。
 - 开启 JNI 跟踪后，`jni-call` 和 `jni-field-get` 的对象结果为空时附带 `returned_null=true`。原始类型零值、方法未命中及抛出异常不带该标记。正常空引用不会产生额外的严格 JNI 诊断。方法查找或调用失败时，结合 `slot`、`reason` 和已知签名区分成员缺失、无效方法 ID、静态属性或返回类型不匹配。
+- `DUCKEMU_JNI_TRACE=1` 时，属于当前线程的有效 `JNIEnv` 在调用前后均可用，且待处理异常状态改变时，记录 `jni-exception`。检查、取得、描述或清除异常的操作也记录状态未改变的调用。`before` 和 `after` 是布尔值，不能标识异常对象。字段访问出现 `class-mismatch` 时另记 `jni-field-type` 的 `owner` 和 `receiver`。附加观测不计入诊断，清除异常不会冲销历史诊断。独立案例可通过 [case jni](cases.md#读取一次运行的-jni-诊断) 复核。
 
 Worker 在运行实例销毁后、结束状态前向标准错误写入一条 `init-so: jni_requests=` JSON。`total` 为失败事件数，`entries` 最多保留前 4 条，长度预算为 3,800 字节，`omitted` 表示省略数量。`class`、`name`、`signature`、`reason` 的原始上限分别是 128、96、160、48 字节。发生截断或无效编码替换时 `truncated` 为真。`loader_id` 在类查找失败时标识发起查找的加载器，在已知目标类的成员查找失败时标识目标类的定义加载器。未知值为 `null`。空类导致的注册失败没有可核实的定义加载器。
 

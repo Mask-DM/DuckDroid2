@@ -82,6 +82,20 @@ python3 -B "$DUCK" case status
 
 `check` 检查清单、路径、文件及基本 ELF 头，并报告 Worker 和显式输入文件的 SHA-256。目录树内容、实际 DEX 解析、动态依赖、降权后的访问和 JNI 行为需要运行验证。文件路径以 `inputs/` 为基准，禁止宿主绝对路径、符号链接和 `..`。`@platform/liblog.so` 仅供演示。字段名、取值和路径由程序校验，不接受额外的命令行片段。`timeout` 单位为秒，范围 1 至 3600。
 
+## 读取一次运行的 JNI 诊断
+
+在当前案例目录，将 `RUN_ID` 设为 `runs/` 中选定的目录名。下面的命令只读该运行实例，既可用于成功记录，也可用于已结束的失败记录。
+
+```sh
+RUN_ID=20250101T120000.000000Z
+python3 -B "$DUCK" case jni "$RUN_ID"
+```
+
+- `ok` 表示读取和校验成功。`run_ok`、`phase`、`finish` 是该次运行的结果。`jni_on_load` 或 `jni_registered` 为 `null` 时，结果文件没有给出对应值。
+- `groups` 按诊断类别、类、成员名、签名、槽号、线程、操作和原因分组。`count` 是次数，`first_line`、`last_line` 是 `stderr.log` 从 1 开始的行号。正常返回空引用不增加诊断。
+- `count_source` 优先使用 `result.json` 中的计数。提前失败且缺少此字段时，用清理阶段和结束状态核对 Worker 的 `jni_requests.total`。有摘要时同时检查其格式和计数。来源不一致、缺失计数或日志缺少结束行时查询失败。
+- 需要核实异常处理时，在下一次运行前将 `case.json` 的 `jni_trace` 设为 `true`。`exception_events` 中 `before` 和 `after` 表示调用前后的待处理异常状态，1 表示有异常。`field_types` 记录字段类型归属不匹配时的声明类和接收者类。`exception_trace_observed=false` 只表示日志中没有这类事件。请回到同一线程的原始行核对先后顺序，分组无法证明因果关系。日志可能包含敏感信息，请留在案例目录。
+
 ## 怎样按需补环境
 
 先看 `stderr.log` 的首个偏差，确认调用者接下来如何处理。每次只变更一个条件，比较新旧 `runs/` 目录中的 `case.json`、`result.json` 和监控事件。没有可靠输入时保留错误。
