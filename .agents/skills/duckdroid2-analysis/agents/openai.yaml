@@ -1,0 +1,4 @@
+interface:
+  display_name: "DuckDroid2 证据分析"
+  short_description: "用指定 SO 的运行记录验证假设、定位首处偏差并核对 C 模型"
+  default_prompt: "使用 $duckdroid2-analysis 核对当前案例的实际执行，比较竞争解释，给出首处偏差及尚未验证的范围。"

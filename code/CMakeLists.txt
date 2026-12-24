@@ -350,6 +350,12 @@ set(duck_tools
 foreach(tool IN LISTS duck_tools)
   configure_file("tools/${tool}" "${tool}" COPYONLY)
 endforeach()
+# Keep a single skill source and preserve its relative links in both kits.
+set(duck_skill ".agents/skills/duckdroid2-analysis")
+set(duck_skill_files SKILL.md agents/openai.yaml references/evidence.md)
+foreach(file IN LISTS duck_skill_files)
+  configure_file("../${duck_skill}/${file}" "${duck_skill}/${file}" COPYONLY)
+endforeach()
 include(cmake/Standalone.cmake)
 duckemu_set_warnings(duckemu_mcp)
 

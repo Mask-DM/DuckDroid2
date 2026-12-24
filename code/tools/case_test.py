@@ -120,7 +120,7 @@ class CaseTest(unittest.TestCase):
         kit.mkdir()
         for name in ("duck.py", "case_workspace.py", "case_runner.py", "duckemu_worker"):
             shutil.copy2(DUCK.parent / name, kit / name)
-        for name in ("aosp15/userland", "adb", "art", "trace_viewer", "mcp"):
+        for name in ("aosp15/userland", "adb", "art", "trace_viewer", "mcp", ".agents/skills/duckdroid2-analysis"):
             shutil.copytree(DUCK.parent / name, kit / name)
         cls.duck = kit / "duck.py"
         cls.liblog = kit / "aosp15/userland/system/lib64/liblog.so"
@@ -158,6 +158,30 @@ class CaseTest(unittest.TestCase):
         for file in ("case.json", "AGENTS.md"):
             self.assertTrue((case / file).is_file(), file)
         return case
+
+    def test_skill_follows_current_kit(self):
+        case = self.new("分析 任务")
+        relative = Path(".agents/skills/duckdroid2-analysis")
+        skill = self.duck.parent / relative
+        entry = skill / "SKILL.md"
+        for name in ("SKILL.md", "references/evidence.md", "agents/openai.yaml"):
+            self.assertTrue((skill / name).is_file(), name)
+        self.assertEqual(self.cli(case, "status")["analysis_skill"], str(entry))
+        original = (case / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn(str(entry), original)
+        self.assertFalse((case / ".agents").exists())
+
+        # A tools-only kit must neither advertise the previous kit nor rewrite an existing case.
+        other = self.base / "工具 套件"
+        shutil.copytree(self.duck.parent, other, ignore=shutil.ignore_patterns(".agents", "aosp15", "duckemu_worker"))
+        self.duck = other / "duck.py"
+        self.assertNotIn("analysis_skill", self.cli(case, "status"))
+        other_case = self.new("普通任务")
+        self.assertNotIn("SKILL.md", (other_case / "AGENTS.md").read_text(encoding="utf-8"))
+        shutil.copytree(skill, other / relative)
+        self.assertEqual(self.cli(case, "status")["analysis_skill"], str(other / relative / "SKILL.md"))
+        self.assertEqual((case / "AGENTS.md").read_text(encoding="utf-8"), original)
+        self.assertFalse(list((case / "runs").iterdir()))
 
     def test_setup_boundaries(self):
         source = self.base / "source"

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-# Install only the tools, worker and generated guest platform. Never copy build logs,
+# Install only the listed tools, guidance, worker and generated guest platform. Never copy build logs,
 # user inputs, optional plugins or the original source directory into the kit.
 if(TARGET duckemu_user_registry)
   install(CODE [[message(FATAL_ERROR "Use a build without an external application registry")]]
@@ -32,6 +32,11 @@ install(FILES "${libc_so}" "${libm_so}" "${dl_so}" "${dl_android_so}"
 install(FILES "${stdcxx_so}" "${libcxx_so}" "${liblog_so}" "${zlib_so}"
   "${libandroid_so}" "${libjnigraphics_so}" "${glesv2_so}"
   DESTINATION aosp15/userland/system/lib64 COMPONENT Standalone EXCLUDE_FROM_ALL)
+foreach(file IN LISTS duck_skill_files)
+  get_filename_component(subdir "${duck_skill}/${file}" DIRECTORY)
+  install(FILES "${CMAKE_CURRENT_BINARY_DIR}/${duck_skill}/${file}"
+    DESTINATION "${subdir}" COMPONENT Standalone EXCLUDE_FROM_ALL)
+endforeach()
 foreach(doc LICENSE THIRD_PARTY_NOTICES.md docs/cases.md)
   configure_file("../${doc}" "standalone/${doc}" COPYONLY)
   install(FILES "${CMAKE_CURRENT_BINARY_DIR}/standalone/${doc}"

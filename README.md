@@ -15,6 +15,12 @@ DuckDroid2 是运行在 **x86_64 Linux** 上的 Android 15 ARM64 用户态模拟
 
 [独立 SO 工作指南](docs/cases.md) · [构建与运行](#构建) · [运行测试](#测试) · [目录说明](docs/目录说明.md) · [运行时契约](docs/runtime-contract.md) · [依赖与许可](THIRD_PARTY_NOTICES.md)
 
+## AI 分析技能
+
+[`$duckdroid2-analysis`](.agents/skills/duckdroid2-analysis/SKILL.md) 帮助 AI 把问题转成可验证的预测。它区分框架、依赖与目标程序，指导选择静态检查、动态观测或单变量实验，并给出[可运行的反例](.agents/skills/duckdroid2-analysis/references/evidence.md)。例如可以请 AI “用 `$duckdroid2-analysis` 核对两个运行实例的输入和结束状态。若执行路径相同，找出数据首次不同的位置，并说明哪些结论还不能成立。”
+
+构建目录和 Standalone 套件携带同一份技能。只打开案例时，在该目录用当前套件执行 `python3 -B "$KIT/duck.py" case status`，从 `analysis_skill` 读取入口路径。无需把案例放进仓库。详见[案例工作指南](docs/cases.md#ai-分析技能)。
+
 ## 实战　同一串 VM 指令为什么得到两个结果
 
 [可运行的 C 源码](code/tests/scalar_vm/)包括标量解释器、三段算术程序和相应的普通 C 写法。用同一个条件槽执行选择和分支，初始高位改变时，VM 仍执行相同的四步，返回值却会从 `0` 变成 `1`。数组示例展示如何定位第一条写入不同数值的 ARM64 指令。

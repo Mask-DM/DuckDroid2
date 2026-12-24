@@ -27,7 +27,7 @@ def add_parser(sub):
     new.add_argument("--demo", action="store_true", help="Use the bundled ARM64 liblog.so")
     actions.add_parser("check", help="Validate the current case without running it")
     actions.add_parser("run", help="Initialize the SO once in a fresh run directory")
-    actions.add_parser("status", help="Show current case and latest recorded result")
+    actions.add_parser("status", help="Show current case, latest recorded result and available analysis skill")
     remove = actions.add_parser("remove", help="From the task root, preview removal of one case")
     remove.add_argument("name")
     remove.add_argument("--confirm", help="Confirm the exact preview, including inputs and reports")
@@ -113,6 +113,11 @@ def case_path(root, name):
     return root / name
 
 
+def analysis_skill(kit):
+    entry = kit / ".agents/skills/duckdroid2-analysis/SKILL.md"
+    return entry if entry.is_file() else None
+
+
 def create(path, demo, cli):
     path.mkdir(mode=0o711)
     try:
@@ -126,14 +131,18 @@ def create(path, demo, cli):
         save(path / "case.json", dict(package="org.duckdroid.platform" if demo else "org.example.app",
                                       library="@platform/liblog.so" if demo else "target.so", timeout=120))
         command = "python3 -B " + shlex.quote(str(cli)) + " case"
+        skill = analysis_skill(cli.parent)
+        guidance = (f"分析证据时可读取 `{skill}`。切换套件后以当前 case status 的 analysis_skill 为准。\n\n"
+                    if skill else "")
         (path / "AGENTS.md").write_text(
             f"# 当前案例　{path.name}\n\n"
             f"唯一工作目录为 `{path}`。先核对 pwd，再读 case.json 和 reports/ 下的结论。"
             "不要更改工作目录标识、重新 setup、另建同名任务或自动选择其他目录。\n\n"
+            f"{guidance}"
             "1. 先用 `" + command + " status` 核对当前案例与最近一次结果。\n"
             "2. 原始输入放 inputs/，外部共享输入只读。根据已有证据更新 case.json。"
             "不要启动 APK、模拟器或额外服务，不伪造对象、返回值或方法体。\n"
-            "3. 依次执行 `" + command + " check` 和 `" + command + " run`。"
+            "3. 需要新执行时，依次执行 `" + command + " check` 和 `" + command + " run`。"
             "每次只改一个条件。保留 runs/ 中的原始记录，结论写入 reports/。\n"
             "4. 需要指令记录时，使用支持跟踪的套件并在 case.json 中设置 insn_trace。"
             "省略 limit 或设为 0 时不限条数，可用正整数限制条数。"
@@ -241,6 +250,9 @@ def execute(args, report, kit, isolated_command):
         if operation == "status":
             runs = sorted((path / "runs").iterdir())
             report.update(runs=len(runs), latest=None)
+            skill = analysis_skill(kit)
+            if skill:
+                report["analysis_skill"] = str(skill)
             if runs:
                 latest = checked_dir(runs[-1])
                 result = latest / "result.json"

@@ -40,7 +40,7 @@ static inline unsigned plain_decisions(int64_t a, int64_t b, uint64_t seed) {
 
 ## 在 DuckDroid2 里跑两个 ARM64 SO
 
-沿用上面的变量。按 [Linux 构建依赖](../README.md#构建)准备工具链和 AOSP 15 源码，设置 `AOSP15_ROOT`。跟踪还需要 Capstone 5 以上和 pkg-config。只验证算术时可以将 `DUCKEMU_ENABLE_TRACE` 设为 `OFF`，此时注册两个测试，跳过下文的轨迹命令。示例从源码构建，Standalone 安装包只携带通用运行工具和平台库。
+沿用上面的变量。按 [Linux 构建依赖](../README.md#构建)准备工具链和 AOSP 15 源码，设置 `AOSP15_ROOT`。跟踪还需要 Capstone 5 以上和 pkg-config。只验证算术时可以将 `DUCKEMU_ENABLE_TRACE` 设为 `OFF`，此时注册两个测试，跳过下文的轨迹命令。示例从源码构建，Standalone 套件携带分析技能、运行工具和平台库，示例二进制在源码构建目录生成。
 
 ```sh
 BUILD="$OUT/build"
@@ -122,6 +122,8 @@ python3 -B "$DUCK" trace diff "$M" "$N" --writes
 `VM_OK` 同时允许程序执行到末尾，此时 `tag=0`。需要返回值的测试必须同时检查标签。`VM_BOUNDS` 指输入或内存范围错误，`VM_BAD_PHI` 指前驱选择失败，`VM_LIMIT` 指步数用尽。失败保留之前的写入。未知操作、外部调用 `34` 和超出支持范围的转换返回 `VM_UNSUPPORTED`。浮点算术、数值转换和浮点返回路径拒绝非有限值。浮点路径假设 IEEE 754 和最近偶数舍入，窄化前绝对值超过 `FLT_MAX` 会直接拒绝。可运行范围限于这 12 类指令中实现的形式。没有通用二进制转 C 功能。
 
 ## AI 接手清单
+
+通用验证方法见 [DuckDroid2 分析技能](../.agents/skills/duckdroid2-analysis/SKILL.md)。以下步骤适用于本页的自编算术程序。
 
 1. **确认目录与证据。** 复跑本页使用仓库外的 `OUT`。处理实际任务时定位用户指定的案例，读本例约定，核对输入摘要、构建版本、模块和执行边界。按[独立 SO 工作指南](cases.md)管理环境和输出。
 2. **写出能推翻猜测的输入。** 先写普通 C 的已知答案，再构造只改一个量的反例。例如只改条件槽高位，或者只改数组最后一个字节。列出期望返回值、哪些字节会改变、哪些必须保持不变。
