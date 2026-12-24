@@ -129,7 +129,11 @@ void checkStoppedTrace(const std::string& directory) {
         CHECK_RESULT(x0);
         if (x0.ok()) CHECK_EQ(x0.value(), i + 1);
     }
-    world.stopInsnTrace();
+    // A capped capture must be visible before the rest of the workload
+    // finishes. An outer timeout can otherwise lose the entire trace.
+    CHECK_EQ(splitLines(readFile(directory + "/code.log")).size(), 2);
+    CHECK_EQ(splitLines(readFile(directory + "/threads.tsv")).size(), 1);
+    CHECK(world.stopInsnTrace());
     CHECK_EQ(stops, 2);
     const auto lines = splitLines(readFile(directory + "/code.log"));
     CHECK_EQ(lines.size(), 2);

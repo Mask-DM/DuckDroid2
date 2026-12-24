@@ -491,6 +491,7 @@ class FileInsnTrace final : public InsnTraceSink
 		{
 			const std::string note = svcNote(engine, *info);
 			emitCodeLine(line, address, *info, reads, "{}", note);
+			flushAtLimit(line);
 			PendingInstruction &pending = pending_[engine_id];
 			pending.valid = false;
 			return;
@@ -597,6 +598,18 @@ class FileInsnTrace final : public InsnTraceSink
 				emitMemoryAccess(pending.line, state->second.current.accesses[i]);
 			}
 			state->second.current.access_count = 0;
+		}
+		flushAtLimit(pending.line);
+	}
+
+	void flushAtLimit(uint64_t line)
+	{
+		// The guest can keep running long after its last captured instruction.
+		// Publish the completed prefix now. finish() still checks write errors.
+		if (max_instructions_ && line == max_instructions_ - 1)
+		{
+			for (auto *file : { code_.get(), bl_.get(), rw_.get(), threads_.get() })
+				file->flush();
 		}
 	}
 
