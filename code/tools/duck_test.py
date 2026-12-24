@@ -2,6 +2,7 @@
 """Application verification is independent of an optional application-owned receipt."""
 
 import contextlib
+import gzip
 import io
 import json
 from pathlib import Path
@@ -174,21 +175,93 @@ class InstructionTraceTest(unittest.TestCase):
                 (self.left / "code.log").write_text(bad)
                 self.assertIn("code.log", self.report("summary", self.left, expected=1)["error"])
 
+    def test_gzip_summary_and_diff(self):
+        data = self.row(asm="ret") + self.row(1, 8, writes='{"X1":"0x2"}')
+        (self.left / "code.log").write_text(data)
+        compressed = self.right / "code.log.gz"
+        compressed.write_bytes(gzip.compress(data.encode()))
+        result = self.report("summary", self.right)
+        self.assertEqual((result["instructions"], result["branches"]), (2, 1))
+        self.assertTrue(self.report("diff", self.left, self.right, "--writes")["equal"])
+        compressed.write_bytes(gzip.compress(data.replace("0x2", "0x3").encode()))
+        diff = self.report("diff", self.right, self.left, "--register", "X1")["first_difference"]
+        self.assertEqual((diff["index"], diff["kind"], diff["registers"]), (1, "writes", ["X1"]))
+        self.assertEqual(list(self.right.iterdir()), [compressed])
+
+    def test_ambiguous_log(self):
+        for path in (self.left, self.right):
+            (path / "code.log").write_text(self.row())
+        (self.right / "code.log.gz").write_bytes(gzip.compress(self.row().encode()))
+        for args in (("summary", self.right), ("diff", self.left, self.right)):
+            self.assertIn("exactly one", self.report(*args, expected=1)["error"])
+
+    def test_bad_gzip(self):
+        code = self.left / "code.log.gz"
+        valid = gzip.compress(self.row().encode(), mtime=0)
+        # A reserved deflate block type, a corrupt CRC and a truncated footer.
+        bad_block = valid[:10] + b"\x07" + valid[11:]
+        bad_crc = valid[:-8] + bytes([valid[-8] ^ 1]) + valid[-7:]
+        for bad in (b"bad header", bad_block, bad_crc, valid[:-1], gzip.compress(b""),
+                    gzip.compress(self.row(asm="a" * 4096).encode()), gzip.compress(self.row(2).encode())):
+            with self.subTest(length=len(bad)):
+                code.write_bytes(bad)
+                self.assertIn("code.log.gz", self.report("summary", self.left, expected=1)["error"])
+        code.write_bytes(bad_crc)
+        (self.right / "code.log.gz").write_bytes(gzip.compress(self.row(offset=4).encode()))
+        # An early difference must not hide a bad trailer or misattribute its filename.
+        for a, b in ((self.left, self.right), (self.right, self.left)):
+            self.assertIn(str(code), self.report("diff", a, b, expected=1)["error"])
+
     def test_validate_past_difference(self):
         (self.left / "code.log").write_text(self.row())
         for data in ("", self.row(offset=8) + self.row(1) + "truncated"):
             (self.right / "code.log").write_text(data)
             self.report("diff", self.left, self.right, expected=1)
 
-    def test_bounded_summary(self):
+    def test_long_summary(self):
+        unique = 262_145
+        last = 4 * (unique - 1)
+        with (self.left / "code.log").open("w") as stream:
+            for index in range(unique):
+                stream.write(self.row(index, 4 * index, "ret" if index == 0 else "nop"))
+            for index, offset in enumerate((0, last, last), unique):
+                stream.write(self.row(index, offset, "ret"))
+        report = self.report("summary", self.left)
+        self.assertEqual(report["instructions"], unique + 3)
+        self.assertEqual(report["unique_offsets"], unique)
+        self.assertEqual(report["branches"], 4)
+        self.assertEqual(report["hot_offsets"],
+                         [dict(offset=hex(last), count=3), dict(offset="0x0", count=2)] +
+                         [dict(offset=hex(i * 4), count=1) for i in range(1, 9)])
+        self.assertEqual(report["hot_branches"],
+                         [dict(offset="0x0", count=2), dict(offset=hex(last), count=2)])
+        self.assertEqual(list(self.left.iterdir()), [self.left / "code.log"])
+
+    def test_summary_spill_boundaries(self):
         from unittest.mock import patch
-        data = "".join(self.row(i, 4 * i) for i in range(20))
-        for path in (self.left, self.right):
-            (path / "code.log").write_text(data)
-        self.assertEqual(len(self.report("summary", self.left)["hot_offsets"]), 10)
-        with patch("insn_report._MAX_OFFSETS", 19):
-            self.report("summary", self.left, expected=1)
-            self.assertTrue(self.report("diff", self.left, self.right)["equal"])
+        peak = (1 << 64) - 4
+        data = "".join(self.row(i, off, "ret", base=0) for i, off in enumerate((peak, 4, peak, 4)))
+        code = self.left / "code.log"
+        code.write_text(data)
+        with patch("insn_report._BATCH_OFFSETS", 1):
+            report = self.report("summary", self.left)
+            self.assertEqual(report["hot_offsets"], [dict(offset="0x4", count=2), dict(offset=hex(peak), count=2)])
+            self.assertEqual(report["hot_branches"], report["hot_offsets"])
+            self.assertEqual(report["unique_offsets"], 2)
+            code.write_text(data + "truncated")
+            self.assertIn("line 5", self.report("summary", self.left, expected=1)["error"])
+
+    def test_summary_storage_error(self):
+        import sqlite3
+        from unittest.mock import patch
+        (self.left / "code.log").write_text(self.row() + self.row(1, 4))
+        limited = sqlite3.connect("")
+        self.addCleanup(limited.close)
+        limited.execute("PRAGMA max_page_count = 1")
+        with patch("insn_report._BATCH_OFFSETS", 1), patch("sqlite3.connect", return_value=limited):
+            self.assertIn("SQLite", self.report("summary", self.left, expected=1)["error"])
+        with self.assertRaises(sqlite3.ProgrammingError):
+            limited.execute("SELECT 1")
 
     def test_usage(self):
         for flags in (["--register", "Q0"], ["--writes", "--register", "X0"]):

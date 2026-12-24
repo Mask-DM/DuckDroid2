@@ -831,23 +831,26 @@ Result<std::unique_ptr<InsnTraceSink> > createInsnTrace(
 			"cannot create trace directory " + options.directory + ": " + directory_error.message() };
 	}
 
-	const std::string base = options.directory;
-	auto code = BufferedFile::open(base + "/code.log", options.exclusive_files);
+	auto open = [&](const char *name) {
+		return BufferedFile::open(options.directory + "/" + name + (options.gzip ? ".gz" : ""),
+			options.exclusive_files, options.gzip);
+	};
+	auto code = open("code.log");
 	if (!code.ok())
 	{
 		return code.error();
 	}
-	auto bl = BufferedFile::open(base + "/bl.log", options.exclusive_files);
+	auto bl = open("bl.log");
 	if (!bl.ok())
 	{
 		return bl.error();
 	}
-	auto rw = BufferedFile::open(base + "/rw.log", options.exclusive_files);
+	auto rw = open("rw.log");
 	if (!rw.ok())
 	{
 		return rw.error();
 	}
-	auto threads = BufferedFile::open(base + "/threads.tsv", options.exclusive_files);
+	auto threads = open("threads.tsv");
 	if (!threads.ok())
 	{
 		return threads.error();

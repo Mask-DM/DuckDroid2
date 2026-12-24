@@ -21,7 +21,7 @@ BufferedFile::~BufferedFile()
 	close();
 }
 
-Result<std::unique_ptr<BufferedFile> > BufferedFile::open(std::string_view path, bool exclusive)
+Result<std::unique_ptr<BufferedFile> > BufferedFile::open(std::string_view path, bool exclusive, bool gzip)
 {
 	const std::string file_path(path);
 	const int flags = O_CREAT | O_WRONLY | O_CLOEXEC | (exclusive ? O_EXCL : O_TRUNC);
@@ -31,7 +31,14 @@ Result<std::unique_ptr<BufferedFile> > BufferedFile::open(std::string_view path,
 		return Error{ ErrorCode::NotFound,
 			"cannot open trace file " + file_path + ": " + std::strerror(errno) };
 	}
-	return std::unique_ptr<BufferedFile>(new BufferedFile(fd));
+	auto stream = std::unique_ptr<BufferedFile>(new BufferedFile(fd));
+	if (gzip)
+	{
+		stream->compressed_ = ::gzdopen(fd, "wb1");
+		if (!stream->compressed_)
+			return Error{ ErrorCode::Internal, "cannot initialize gzip trace " + file_path };
+	}
+	return stream;
 }
 
 void BufferedFile::write(std::string_view text)
@@ -45,78 +52,54 @@ void BufferedFile::write(const char *data, size_t size)
 	{
 		return;
 	}
+	if (size > kCapacity - used_) flush();
 	if (size >= kCapacity)
 	{
-		flush();
-		const char *cursor = data;
-		size_t remaining = size;
-		while (remaining > 0)
-		{
-			const ssize_t written = ::write(fd_, cursor, remaining);
-			if (written < 0)
-			{
-				if (errno == EINTR)
-				{
-					continue;
-				}
-				failed_ = true;
-				return;
-			}
-			if (written == 0)
-			{
-				failed_ = true;
-				return;
-			}
-			cursor += written;
-			remaining -= static_cast<size_t>(written);
-		}
+		writeAll(data, size);
 		return;
-	}
-	if (used_ + size > kCapacity)
-	{
-		flush();
 	}
 	std::memcpy(buffer_.get() + used_, data, size);
 	used_ += size;
 }
 
+void BufferedFile::writeAll(const char *data, size_t size)
+{
+	while (size && !failed_)
+	{
+		// Bound gzwrite's unsigned length and signed return value.
+		const size_t n = size > kCapacity ? kCapacity : size;
+		const ssize_t written = compressed_ ? ::gzwrite(compressed_, data, static_cast<unsigned>(n))
+		                                    : ::write(fd_, data, n);
+		if (written < 0 && !compressed_ && errno == EINTR) continue;
+		if (written <= 0)
+		{
+			failed_ = true;
+			return;
+		}
+		data += written;
+		size -= static_cast<size_t>(written);
+	}
+}
+
 void BufferedFile::flush()
 {
-	if (fd_ < 0 || used_ == 0)
-	{
-		return;
-	}
-	const char *cursor = buffer_.get();
-	size_t remaining = used_;
-	while (remaining > 0)
-	{
-		const ssize_t written = ::write(fd_, cursor, remaining);
-		if (written < 0)
-		{
-			if (errno == EINTR)
-			{
-				continue;
-			}
-			failed_ = true;
-			break;
-		}
-		if (written == 0)
-		{
-			failed_ = true;
-			break;
-		}
-		cursor += written;
-		remaining -= static_cast<size_t>(written);
-	}
+	if (fd_ < 0 || !used_) return;
+	writeAll(buffer_.get(), used_);
 	used_ = 0;
+	if (compressed_ && !failed_ && ::gzflush(compressed_, Z_SYNC_FLUSH) != Z_OK)
+		failed_ = true;
 }
 
 bool BufferedFile::close()
 {
 	if (fd_ >= 0)
 	{
-		flush();
-		if (::close(fd_) != 0) failed_ = true;
+		writeAll(buffer_.get(), used_);
+		used_ = 0;
+		// gzclose also emits the checksum for an empty channel.
+		if (compressed_ ? ::gzclose(compressed_) != Z_OK : ::close(fd_) != 0)
+			failed_ = true;
+		compressed_ = nullptr;
 		fd_ = -1;
 	}
 	return !failed_;

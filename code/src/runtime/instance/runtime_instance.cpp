@@ -1341,7 +1341,7 @@ Result<RuntimeInstance::LibraryLoadInfo> RuntimeInstance::loadLibraryWithInfo(st
 Result<RuntimeInstance::LibraryLoadInfo> RuntimeInstance::loadLibraryWithTrace(std::string_view path,
 	const observer::ModuleInsnTrace &trace)
 {
-	if (!trace.limit || trace.directory.empty() || trace.offset % 4 || trace.size % 4 ||
+	if (trace.directory.empty() || trace.offset % 4 || trace.size % 4 ||
 		(!trace.size && trace.offset))
 		return Error{ ErrorCode::InvalidArgument, "invalid module instruction trace options" };
 
@@ -1358,6 +1358,7 @@ Result<RuntimeInstance::LibraryLoadInfo> RuntimeInstance::loadLibraryWithTrace(s
 		options.size = trace.size ? trace.size : span;
 		options.directory = trace.directory;
 		options.max_instructions = trace.limit;
+		options.gzip = trace.gzip;
 		options.exclusive_files = true;
 		// loadModule owns the scheduler execution lock here. startInsnTrace()
 		// on RuntimeInstance would acquire the same lock a second time.

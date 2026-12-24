@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Translate a case input manifest to the existing strict, standalone worker."""
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
+import gzip
 import hashlib
 import os
 from pathlib import Path
@@ -9,6 +11,7 @@ import re
 import signal
 import subprocess
 import time
+import zlib
 
 
 FILES = ("library", "rom_libc", "dex_loader", "property_file", "bind_snapshot", "verified_archive")
@@ -17,7 +20,7 @@ OPTIONS = set(FILES + DIRECTORIES) | {
     "package", "timeout", "dex_strings", "dex_context", "state_dirs", "jni_trace", "immutable_roots",
     "insn_trace",
 }
-DEFAULT_INSN_LIMIT = 10_000
+DEFAULT_INSN_LIMIT = 0
 
 
 def digest(path):
@@ -48,11 +51,13 @@ def sequence(config, field):
 
 
 def validate_insn_trace(options):
-    if not isinstance(options, dict) or options.keys() - {"limit", "offset", "size"}:
-        raise ValueError("insn_trace must be an object with only limit, offset and size")
+    if not isinstance(options, dict) or options.keys() - {"limit", "offset", "size", "compression"}:
+        raise ValueError("insn_trace must be an object with only limit, offset, size and compression")
+    if "compression" in options and options["compression"] != "gzip":
+        raise ValueError("insn_trace.compression must be gzip or omitted")
     limit = options.get("limit", DEFAULT_INSN_LIMIT)
-    if type(limit) is not int or not 1 <= limit <= 1_000_000:
-        raise ValueError("insn_trace.limit must be an integer from 1 to 1000000")
+    if type(limit) is not int or not 0 <= limit < (1 << 64):
+        raise ValueError("insn_trace.limit must be an unsigned 64-bit integer (0 for unlimited)")
     if "offset" in options or "size" in options:
         offset, size = options.get("offset"), options.get("size")
         if (type(offset) is not int or type(size) is not int or offset < 0 or size <= 0
@@ -151,26 +156,51 @@ def prepare(base, config, kit, shared):
     return command, hashes
 
 
+@contextmanager
+def _trace_stream(path):
+    with path.open("rb") as raw:
+        if path.suffix != ".gz":
+            yield raw
+            return
+        # gzip accepts a file with no members. Even an empty trace needs a valid member.
+        if not raw.peek(1):
+            raise RuntimeError(f"Missing gzip stream in {path}")
+        try:
+            with gzip.open(raw, "rb") as stream:
+                yield stream
+        except (gzip.BadGzipFile, EOFError, zlib.error) as error:
+            raise RuntimeError(f"Invalid gzip stream in {path}: {error}") from error
+
+
 def read_insn_trace(folder, trace):
     if folder.is_symlink():
         raise RuntimeError(f"Linked instruction trace directory: {folder}")
-    for name in ("code.log", "rw.log", "bl.log", "threads.tsv"):
-        path = folder / name
+    suffix = ".gz" if trace.get("compression") == "gzip" else ""
+    files = {name: folder / (name + suffix) for name in ("code.log", "rw.log", "bl.log", "threads.tsv")}
+    for path in files.values():
         if path.is_symlink() or not path.is_file():
             raise RuntimeError(f"Missing or invalid instruction trace output: {path}")
+    limit = trace["limit"]
     lines = 0
-    with (folder / "code.log").open("rb") as stream:
+    with _trace_stream(files["code.log"]) as stream:
         # The writer uses a 4096-byte buffer and seven tab-separated fields.
         while line := stream.readline(4096):
             if not line.endswith(b"\n") or line.count(b"\t") != 6:
                 raise RuntimeError("Incomplete instruction record in code.log")
             lines += 1
-            if lines > trace["limit"]:
+            if limit and lines > limit:
                 raise RuntimeError("Instruction trace exceeds its requested limit")
     # threads.tsv records thread transitions, not one row per instruction.
-    if bool(lines) != bool((folder / "threads.tsv").stat().st_size):
-        raise RuntimeError("Instruction and thread trace outputs disagree")
-    trace.update(lines=lines, has_records=lines > 0, limit_reached=lines == trace["limit"])
+    side_files = ("threads.tsv", "rw.log", "bl.log") if suffix else ("threads.tsv",)
+    for name in side_files:
+        with _trace_stream(files[name]) as stream:
+            if name == "threads.tsv" and bool(lines) != bool(stream.read(1)):
+                raise RuntimeError("Instruction and thread trace outputs disagree")
+            if suffix:
+                # Reading to EOF checks the gzip trailer even for data we don't parse.
+                while stream.read(64 * 1024):
+                    pass
+    trace.update(lines=lines, has_records=lines > 0, limit_reached=limit > 0 and lines == limit)
 
 
 def summarize(folder, result):
@@ -228,7 +258,11 @@ def run(runs, config, command, report, isolated_command, save):
             command += ["--insn-trace", str(insn), "--insn-limit", str(limit)]
             if "offset" in options:
                 command += ["--insn-offset", str(options["offset"]), "--insn-size", str(options["size"])]
-            result["insn_trace"] = dict(path=str(insn / "code.log"), limit=limit)
+            if options.get("compression") == "gzip":
+                command.append("--insn-gzip")
+                result["insn_trace"] = dict(path=str(insn / "code.log.gz"), limit=limit, compression="gzip")
+            else:
+                result["insn_trace"] = dict(path=str(insn / "code.log"), limit=limit)
         for output in outputs:
             output.mkdir(mode=0o700)
         for directory in config.get("state_dirs", []):

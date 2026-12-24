@@ -505,7 +505,7 @@ APK 内嵌库和显式资产还要匹配同一安装索引中的同一条目。�
 
 地址回调始终编入后端。逐指令跟踪需要 Capstone 5 和构建选项 `DUCKEMU_ENABLE_TRACE=ON`，与 Worker 的 `--trace` 系统调用记录相互独立。默认构建用 `08_address_hook` 检查订阅行为，开启跟踪后还可运行 `08_insn_trace`、`08_insn_trace_threads` 和 `insn_decode_test`。引擎的回调缓存、停止地址和嵌套调用约定见 [Unicorn ARM64 引擎](../code/third_party/unicorn/README.md)。
 
-在独立 SO 初始化时，Worker 可用 `--insn-trace EMPTY_DIR [--insn-limit N] [--insn-offset N --insn-size N]`，见[案例指南](cases.md#跟踪和比较指令)。使用专门的空目录，和客体根目录分开。`RuntimeInstance::loadLibraryWithTrace` 在目标模块建立映射、执行重定位与 IFUNC 解析后，构造函数执行前开始记录。以该模块基址计算偏移，只采集选定区间内的指令。加载和适用的 JNI 初始化结束或失败时关闭记录。写入或关闭失败会使该调用失败。达到条数上限后将已经生成的记录从用户态缓冲区写出，停止采集，在外层执行返回时撤下对应 CPU 的跟踪回调。
+在独立 SO 初始化时，Worker 可用 `--insn-trace EMPTY_DIR [--insn-gzip] [--insn-limit N] [--insn-offset N --insn-size N]`，见[案例指南](cases.md#跟踪和比较指令)。使用专门的空目录，和客体根目录分开。省略 `--insn-limit` 或传入 0 时，记录到加载结束，不限制条数。正整数只用于按需采样。`--insn-gzip` 通过 zlib 流式压缩四个文件，逐个关闭并检查返回状态。记录格式与未压缩时相同。初始化超时和磁盘写入失败仍可提前结束记录。`RuntimeInstance::loadLibraryWithTrace` 在目标模块建立映射、执行重定位与 IFUNC 解析后，构造函数执行前开始记录。以该模块基址计算偏移，只采集选定区间内的指令。加载和适用的 JNI 初始化结束或失败时关闭记录。写入或关闭失败会使该调用失败。达到条数上限后将已经生成的记录从用户态缓冲区写出，停止采集，在外层执行返回时撤下对应 CPU 的跟踪回调。
 
 `code.log` 为七列制表符分隔记录，依次为十六进制序号、PC、模块内偏移、反汇编、读寄存器、写寄存器和附注。寄存器记录只涉及支持的通用寄存器，不含完整 SIMD 状态。整数比较别名 `CMP`、`CMN`、`TST` 的显式寄存器操作数均作为读取记录。条件标志不在通用寄存器写入表中。`threads.tsv` 记录线程切换。`bl.log` 记录离开观察范围的调用。`rw.log` 每条指令最多记录八次访存，数据是输出该条记录时的内存快照，不能直接当作每次读取时的原值。文件本身无法证明客体完成了初始化。
 

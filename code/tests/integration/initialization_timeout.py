@@ -4,6 +4,7 @@
 import argparse
 from contextlib import contextmanager
 import errno
+import gzip
 import heapq
 import itertools
 import json
@@ -114,8 +115,9 @@ def check_instruction_output(worker, libc, library):
         root = Path(directory)
         args = worker, libc, library, 3000000
         option = "--insn-trace"
-        for flags in ([option], [option, root] * 2, ["--insn-limit", "1"],
-                      [option, root, "--insn-limit", "0"], [option, root, "--insn-limit", "1000001"],
+        for flags in ([option], [option, root] * 2, ["--insn-limit", "1"], ["--insn-gzip"],
+                      [option, root, "--insn-gzip", "--insn-gzip"],
+                      [option, root, "--insn-limit", "-1"], [option, root, "--insn-limit", str(2**64)],
                       [option, root, "--insn-offset", "0"], [option, root, "--insn-size", "12"],
                       [option, root, "--insn-limit", "1", "--insn-limit", "2"],
                       [option, root, "--insn-offset", "2", "--insn-size", "4"],
@@ -139,9 +141,30 @@ def check_instruction_output(worker, libc, library):
         assert "jni_on_load=0x00010006" in output and svc.stat().st_size
         code = (out / "code.log").read_bytes()
         notes = [json.loads(line.split(b"\t")[6]) for line in code.splitlines()]
+        assert len(notes) > 10000
         assert sum(row.get("syscall") == "nanosleep" for row in notes) == 3
         result = invoke_init(*args, option, out)
         assert result.returncode == 1 and (out / "code.log").read_bytes() == code, result
+
+        # Both zero and the default capture the whole load. An explicit
+        # positive budget may exceed the old one-million instruction cap.
+        for value in (0, 1000001, 2**64-1):
+            other = root / str(value)
+            other.mkdir()
+            run_worker(*args, option, other, "--insn-limit", str(value), expected=0)
+            assert (other / "code.log").read_bytes() == code
+
+        bounded = root / "bounded"
+        bounded.mkdir()
+        run_worker(*args, option, bounded, "--insn-limit", "10000", expected=0)
+        assert (bounded / "code.log").read_bytes() == b"".join(code.splitlines(keepends=True)[:10000])
+
+        compressed = root / "compressed"
+        compressed.mkdir()
+        run_worker(*args, option, compressed, "--insn-gzip", expected=0)
+        for name in ('code.log', 'bl.log', 'rw.log', 'threads.tsv'):
+            with gzip.open(compressed / (name + '.gz'), 'rb') as stream:
+                assert stream.read() == (out / name).read_bytes(), name
 
         # Trigger a real final flush failure without filling the host disk.
         def restrict_output():
@@ -153,6 +176,10 @@ def check_instruction_output(worker, libc, library):
         result = invoke_init(*args, option, limited, preexec_fn=restrict_output)
         assert result.returncode == 1 and "instruction trace output incomplete" in result.stderr, result
         assert "initialized " not in result.stdout and (limited / "code.log").stat().st_size <= 16
+        limited_gz = root / "limited_gz"
+        limited_gz.mkdir()
+        result = invoke_init(*args, option, limited_gz, "--insn-gzip", preexec_fn=restrict_output)
+        assert result.returncode == 1 and "instruction trace output incomplete" in result.stderr, result
 
 
 def check_bundled_runtime(worker, libc):

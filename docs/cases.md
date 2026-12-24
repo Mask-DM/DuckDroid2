@@ -125,7 +125,9 @@ python3 -B "$DUCK" case status
 
 ## 跟踪和比较指令
 
-使用带跟踪的套件。在现有 `case.json` 顶层加入 `"insn_trace": {"limit": 2048}`。省略整个字段即关闭指令记录。使用空对象时默认记录 10000 条，`limit` 可取 1 至 1000000 的整数。缩小范围时，在对象内同时提供 `offset` 和 `size`，分别为相对目标模块基址的字节偏移和字节数。两者都按 4 字节对齐，偏移非负，长度为正。先用 `case check` 检查字段。构建能力和实际映射范围在 `case run` 时验证。
+省略 `insn_trace` 时关闭指令记录。使用带跟踪的套件，在 `case.json` 顶层加入 `"insn_trace": {}` 即可开启。省略 `limit` 或设为 `0` 时不限条数，长时间运行前请确认磁盘空间。需要压缩时用 `"insn_trace": {"compression": "gzip"}`，四个文件会追加 `.gz` 扩展名，分析命令按行解压，无需另存副本。压缩不会限制指令数。`timeout` 仍然约束客体初始化时间。Worker 退出后，运行器会读取全部指令，并校验压缩文件的尾部，等待时间随轨迹长度增长。只有在需要短采样时，才用 `"insn_trace": {"limit": 2048}` 最多记录 2048 条。`limit` 只接受 0 至 18446744073709551615 的整数。
+
+缩小范围时，在对象内同时提供 `offset` 和 `size`，分别为相对目标模块基址的字节偏移和字节数。两者都按 4 字节对齐，偏移非负，长度为正。先用 `case check` 检查字段。构建能力和实际映射范围在 `case run` 时验证。
 
 ```sh
 python3 -B "$DUCK" case check
@@ -138,9 +140,9 @@ python3 -B "$DUCK" trace diff "$LEFT" "$RIGHT"
 python3 -B "$DUCK" trace diff "$LEFT" "$RIGHT" --register W0 --register X1
 ```
 
-每次先看 `result.json` 的 Worker 结束状态，再看 `insn_trace` 的 `path`、`lines`、`has_records` 和 `limit_reached`。零条表示没有记录到所选范围内的指令。达到上限时只停止记录，客体继续执行。条数恰好等于上限也会设置 `limit_reached`，仅凭它无法确定还有多少条未记录。初始化失败时可能留下部分轨迹，文件写入失败或被强制中止时不能把文件视为完整记录。
+每次先看 `result.json` 的 Worker 结束状态，再看 `insn_trace` 的 `path`、`lines`、`has_records` 和 `limit_reached`。`lines` 为零表示没有记录到所选范围内的指令。`limit` 为 0 表示不限条数，此时 `limit_reached` 始终为 `false`。达到正数上限时只停止记录，客体继续执行。条数恰好等于上限也会设置 `limit_reached`，仅凭它无法确定还有多少条未记录。初始化失败时可能留下部分轨迹，文件写入失败或被强制中止时不能把文件视为完整记录。
 
-离线命令读取 `insn/code.log`，参数传它的父目录。`summary` 统计指令条数、不同偏移数和热点。`branches` 统计分支类指令的出现次数，包含调用和返回，条件分支即使没有跳转也会计入。最多统计 262144 个不同偏移。`diff` 按记录顺序对比模块内偏移，`--writes` 还对比所有已记录的寄存器写入，或用可重复的 `--register` 指定寄存器。`W0` 与 `X0` 区分。`first_difference.index` 从零开始，类别为 `offset`、`writes` 或 `length`。比较成功时退出码为 0，有无差异看 `equal`。空文件、格式错误、单行超过 4096 字节或读取失败返回 1，用法错误返回 2。
+离线命令读取 `insn/code.log` 或 `insn/code.log.gz`，参数传它的父目录。两者同时存在时拒绝自动选择。长轨迹需要留出足够的运行时间和磁盘空间。请在 Worker 结束后核对 gzip 文件尾和 `result.json`，写入中的 gzip 流可能尚未结束。`summary` 统计指令条数、不同偏移数和热点。`branches` 统计分支类指令的出现次数，包含调用和返回，条件分支即使没有跳转也会计入。不同偏移超过 65536 个时，使用 Python 标准库 SQLite 的私有临时数据库分批合并精确计数，结束时自动清理。临时磁盘用量随不同偏移数增长，无法写入时命令失败。`diff` 按记录顺序对比模块内偏移，`--writes` 还对比所有已记录的寄存器写入，或用可重复的 `--register` 指定寄存器。`W0` 与 `X0` 区分。`first_difference.index` 从零开始，类别为 `offset`、`writes` 或 `length`。比较成功时退出码为 0，有无差异看 `equal`。空文件、格式错误、单行超过 4096 字节或读取失败返回 1，用法错误返回 2。
 
 比较前自行核对库摘要、跟踪范围、线程顺序和上限。工具不匹配线程，不校正寄存器里的指针，也不从相同偏移推断指令编码相同。只观察到了同一段前缀时，结论只覆盖这段前缀。原始记录可能含私有数据，留在当前案例。另有 `threads.tsv` 记录线程切换，`bl.log` 记录区间外调用，`rw.log` 记录访存快照。记录范围和文件语义详见源码仓库的 `docs/runtime-contract.md`。
 

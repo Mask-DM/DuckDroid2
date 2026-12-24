@@ -43,6 +43,7 @@ struct InsnTraceOptions
 	GuestVA arm_address;
 	// The case runner owns a fresh directory. Never replace an existing output.
 	bool exclusive_files = false;
+	bool gzip = false;
 };
 
 // One target library, from immediately before constructors through JNI_OnLoad.
@@ -52,7 +53,8 @@ struct ModuleInsnTrace
 	std::string directory;
 	uint64_t offset = 0;
 	uint64_t size = 0;
-	uint64_t limit = 10000;
+	uint64_t limit = 0; // Zero means no instruction count limit.
+	bool gzip = false;
 };
 
 // The engine-facing half of the trace. Implemented by the file sink when

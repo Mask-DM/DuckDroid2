@@ -284,10 +284,10 @@ def arguments(argv):
     trace = sub.add_parser("trace", help="Inspect offline ARM64 instruction logs")
     commands = trace.add_subparsers(dest="operation", required=True)
     summary = commands.add_parser("summary", help="Count instructions, branches and the ten hottest offsets")
-    summary.add_argument("directory", type=Path, help="Directory containing code.log")
+    summary.add_argument("directory", type=Path, help="Directory containing exactly one of code.log or code.log.gz")
     diff = commands.add_parser("diff", help="Compare relative offsets in recorded order")
-    diff.add_argument("left", type=Path, help="First directory containing code.log")
-    diff.add_argument("right", type=Path, help="Second directory containing code.log")
+    diff.add_argument("left", type=Path, help="First directory containing exactly one of code.log or code.log.gz")
+    diff.add_argument("right", type=Path, help="Second directory containing exactly one of code.log or code.log.gz")
     values = diff.add_mutually_exclusive_group()
     values.add_argument("--writes", action="store_true", help="Also compare all recorded register writes")
     values.add_argument("--register", action="append", type=str.upper, default=[], metavar="NAME",

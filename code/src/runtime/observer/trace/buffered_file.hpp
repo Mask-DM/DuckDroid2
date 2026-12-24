@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <memory>
 #include <string_view>
+#include <zlib.h>
 
 #include "common/error/result.hpp"
 
@@ -17,7 +18,7 @@ namespace duckemu::runtime::observer
 class BufferedFile
 {
     public:
-	static Result<std::unique_ptr<BufferedFile> > open(std::string_view path, bool exclusive = false);
+	static Result<std::unique_ptr<BufferedFile> > open(std::string_view path, bool exclusive, bool gzip);
 	~BufferedFile();
 
 	BufferedFile(const BufferedFile &) = delete;
@@ -40,7 +41,9 @@ class BufferedFile
 
 	static constexpr size_t kCapacity = 1u << 20;
 
+	void writeAll(const char *data, size_t size);
 	int fd_ = -1;
+	gzFile compressed_ = nullptr; // Owns fd_ when non-null.
 	std::unique_ptr<char[]> buffer_;
 	size_t used_ = 0;
 	bool failed_ = false;

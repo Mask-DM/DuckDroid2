@@ -1,16 +1,19 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Offline summaries and comparisons of the ARM64 instruction writer's code.log."""
+"""Offline summaries and comparisons of the ARM64 instruction writer's code.log or code.log.gz."""
 
 from collections import Counter
+from contextlib import closing, contextmanager, ExitStack
+import gzip
 import heapq
 from itertools import zip_longest
 import json
 import re
+import zlib
 
 
 # See insn_trace.cpp (kMaxLine) and insn_decode.cpp (mapRegister).
 _MAX_LINE = 4096
-_MAX_OFFSETS = 262144
+_BATCH_OFFSETS = 65_536
 REGISTERS = {"SP", "FP", "LR"} | {f"X{i}" for i in range(29)} | {f"W{i}" for i in range(31)}
 _HEX = re.compile(r"0x[0-9a-fA-F]{1,16}")
 _BRANCH = re.compile(r"b|blr?|br|bl?ra[ab]z?|ret(?:aa|ab)?|eret(?:aa|ab)?|[ct]bn?z|"
@@ -25,6 +28,8 @@ def _unique(pairs):
 
 
 def _object(text):
+    if text.rstrip(" ") == "{}":
+        return {}
     obj = json.loads(text, object_pairs_hook=_unique)
     if not isinstance(obj, dict):
         raise ValueError("expected an object")
@@ -65,16 +70,26 @@ def _note(text):
 
 
 def _open(directory):
-    path = directory / "code.log"
+    candidates = (directory / "code.log", directory / "code.log.gz")
+    files = [path for path in candidates if path.exists() or path.is_symlink()]
+    if len(files) != 1:
+        raise ValueError(f"Expected exactly one of code.log or code.log.gz in {directory}")
+    path = files[0]
     if not path.is_file():
         raise ValueError(f"Expected a regular file at {path}")
-    return path.open("rb")
+    return gzip.open(path, "rb") if path.suffix == ".gz" else path.open("rb")
 
 
 def _rows(stream):
     base = None
     index = 0
-    while line := stream.readline(_MAX_LINE + 1):
+    while True:
+        try:
+            line = stream.readline(_MAX_LINE + 1)
+        except (EOFError, gzip.BadGzipFile, zlib.error) as error:
+            raise ValueError(f"Invalid gzip trace {stream.name}: {error}") from None
+        if not line:
+            break
         try:
             if len(line) > _MAX_LINE or not line.endswith(b"\n"):
                 raise ValueError("truncated or oversized line")
@@ -105,17 +120,53 @@ def _hot(counts):
     return [dict(offset=hex(offset), count=counts[offset]) for offset in top]
 
 
+@contextmanager
+def _database():
+    import sqlite3
+    try:
+        # An empty filename gives this connection a private, auto-deleted database.
+        with closing(sqlite3.connect("")) as db:
+            db.execute("PRAGMA cache_size = -2048")
+            db.execute("CREATE TABLE counts (word INTEGER PRIMARY KEY, hits INTEGER, branches INTEGER)")
+            yield db
+    except sqlite3.Error as error:
+        raise RuntimeError(f"Temporary SQLite trace counts failed: {error}") from error
+
+
+def _merge(db, hits, branches):
+    # Aligned unsigned byte offsets fit SQLite's signed integer as word indices.
+    db.executemany("INSERT INTO counts VALUES (?, ?, ?) ON CONFLICT(word) DO UPDATE SET "
+                   "hits = hits + excluded.hits, branches = branches + excluded.branches",
+                   ((offset // 4, count, branches[offset]) for offset, count in hits.items()))
+    hits.clear()
+    branches.clear()
+
+
 def summary(directory):
     hits, branches = Counter(), Counter()
-    with _open(directory) as stream:
+    db = None
+    with _open(directory) as stream, ExitStack() as stack:
         for offset, mnemonic, _ in _rows(stream):
+            if len(hits) >= _BATCH_OFFSETS and offset not in hits:
+                if db is None:
+                    db = stack.enter_context(_database())
+                _merge(db, hits, branches)
             hits[offset] += 1
-            if len(hits) > _MAX_OFFSETS:
-                raise ValueError(f"Trace exceeds {_MAX_OFFSETS} distinct offsets")
             if _BRANCH.fullmatch(mnemonic):
                 branches[offset] += 1
-    return dict(instructions=sum(hits.values()), unique_offsets=len(hits), branches=sum(branches.values()),
-                hot_offsets=_hot(hits), hot_branches=_hot(branches))
+        if db is None:
+            return dict(instructions=sum(hits.values()), unique_offsets=len(hits), branches=sum(branches.values()),
+                        hot_offsets=_hot(hits), hot_branches=_hot(branches))
+        _merge(db, hits, branches)
+
+        def top(column):
+            rows = db.execute(f"SELECT word, {column} FROM counts WHERE {column} > 0 "
+                              f"ORDER BY {column} DESC, word LIMIT 10")
+            return [dict(offset=hex(word * 4), count=count) for word, count in rows]
+
+        total, unique, branch_count = db.execute("SELECT sum(hits), count(*), sum(branches) FROM counts").fetchone()
+        return dict(instructions=total, unique_offsets=unique, branches=branch_count,
+                    hot_offsets=top("hits"), hot_branches=top("branches"))
 
 
 def compare(left, right, *, writes=False, registers=()):

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Exercise the built case CLI, including its real ARM64 initialization worker."""
 
+import gzip
 import json
 from pathlib import Path
 import shutil
@@ -13,16 +14,78 @@ import case_runner
 
 
 class InstructionTraceTest(unittest.TestCase):
+    @staticmethod
+    def record(index):
+        offset = 4 * index
+        return f'{index:x}\t{0x1000 + offset:#x}\t{offset:#x}\t"nop"\t{{}}\t{{}}\t{{}}\n'.encode("ascii")
+
     def test_ranges(self):
-        for options in ({}, dict(limit=1), dict(limit=1_000_000, offset=0, size=4)):
+        for options in ({}, dict(limit=0), dict(limit=1), dict(limit=1_000_001, offset=0, size=4),
+                        dict(limit=(1 << 64) - 1), dict(compression="gzip")):
             case_runner.validate_insn_trace(options)
-        for options in (None, False, [], dict(path="elsewhere"), dict(limit=True), dict(limit=0),
-                        dict(limit=1_000_001), dict(limit=1.5), dict(offset=4), dict(size=4),
+        for options in (None, False, [], dict(path="elsewhere"), dict(limit=True), dict(limit=False),
+                        dict(limit=-1), dict(limit=1 << 64), dict(limit=1.5), dict(limit="0"),
+                        dict(limit=None), dict(compression=True), dict(compression=None),
+                        dict(compression=""), dict(compression="GZIP"), dict(compression="zip"),
+                        dict(offset=4), dict(size=4),
                         dict(offset=False, size=4), dict(offset=0, size="4"), dict(offset=-4, size=4),
                         dict(offset=2, size=4), dict(offset=0, size=0), dict(offset=0, size=6),
                         dict(offset=(1 << 64) - 4, size=4)):
             with self.subTest(options=options), self.assertRaisesRegex(ValueError, "insn_trace"):
                 case_runner.validate_insn_trace(options)
+
+    def test_unlimited_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            for name in ("code.log", "rw.log", "bl.log", "threads.tsv"):
+                (folder / name).touch()
+            trace = dict(limit=0)
+            case_runner.read_insn_trace(folder, trace)
+            self.assertEqual(trace, dict(limit=0, lines=0, has_records=False, limit_reached=False))
+            (folder / "threads.tsv").write_bytes(b"0\t0x1\n")
+            with (folder / "code.log").open("wb") as stream:
+                for index in range(10_001):
+                    stream.write(self.record(index))
+            case_runner.read_insn_trace(folder, trace)
+            self.assertEqual(trace, dict(limit=0, lines=10_001, has_records=True, limit_reached=False))
+
+    def test_gzip_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            for name in ("code.log", "rw.log", "bl.log", "threads.tsv"):
+                (folder / (name + ".gz")).write_bytes(gzip.compress(b""))
+            trace = dict(limit=1, compression="gzip")
+            case_runner.read_insn_trace(folder, trace)
+            self.assertEqual(trace["lines"], 0)
+            self.assertFalse(trace["has_records"] or trace["limit_reached"])
+            code = folder / "code.log.gz"
+            code.write_bytes(gzip.compress(self.record(0)))
+            with self.assertRaisesRegex(RuntimeError, "disagree"):
+                case_runner.read_insn_trace(folder, trace)
+            (folder / "threads.tsv.gz").write_bytes(gzip.compress(b"0\t0x1\n"))
+            case_runner.read_insn_trace(folder, trace)
+            self.assertEqual(trace["lines"], 1)
+            self.assertTrue(trace["has_records"] and trace["limit_reached"])
+            code.write_bytes(gzip.compress(self.record(0)[:-1]))
+            with self.assertRaisesRegex(RuntimeError, "Incomplete"):
+                case_runner.read_insn_trace(folder, trace)
+
+    def test_gzip_damage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            files = {"code.log": self.record(0), "threads.tsv": b"0\t0x1\n", "bl.log": b"", "rw.log": b""}
+            for name, data in files.items():
+                (folder / (name + ".gz")).write_bytes(gzip.compress(data))
+            for name in files:
+                path = folder / (name + ".gz")
+                original = path.read_bytes()
+                bad_crc = original[:-8] + bytes([original[-8] ^ 1]) + original[-7:]
+                for damaged in (b"", b"not gzip", original[:-1], bad_crc):
+                    with self.subTest(name=name, size=len(damaged)):
+                        path.write_bytes(damaged)
+                        with self.assertRaisesRegex(RuntimeError, "gzip stream"):
+                            case_runner.read_insn_trace(folder, dict(limit=0, compression="gzip"))
+                path.write_bytes(original)
 
     def test_incomplete_output(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -36,10 +99,10 @@ class InstructionTraceTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "disagree"):
                 case_runner.read_insn_trace(folder, dict(limit=1))
             code = folder / "code.log"
-            code.write_bytes(b"0\t0x100\t0x0\t\"nop\"\t{}\t{}\t")
+            code.write_bytes(self.record(0)[:-1])
             with self.assertRaisesRegex(RuntimeError, "Incomplete"):
                 case_runner.read_insn_trace(folder, dict(limit=1))
-            code.write_bytes((code.read_bytes() + b"\n") * 2)
+            code.write_bytes(self.record(0) + self.record(1))
             with self.assertRaisesRegex(RuntimeError, "exceeds"):
                 case_runner.read_insn_trace(folder, dict(limit=1))
 
@@ -204,6 +267,7 @@ class CaseTest(unittest.TestCase):
         for extra in (dict(timeout=True), dict(immutable_roots=True), dict(jni_trace="false"),
                       dict(state_dirs=["../outside"]), dict(verified_archive="fixture.dex"),
                       dict(insn_trace={"directory": "../outside"}), dict(insn_trace={"size": 4}),
+                      dict(insn_trace={"compression": "zip"}),
                       dict(dex_loader="fixture.dex", dex_strings=[item, item]),
                       dict(dex_loader="fixture.dex", dex_strings=[["bad.name", "f", "s"]])):
             path.write_text(json.dumps(dict(data, **extra)), encoding="utf-8")
@@ -249,8 +313,13 @@ class CaseTest(unittest.TestCase):
             saved = json.loads((folder / "result.json").read_bytes())
             trace = report["insn_trace"]
             self.assertEqual(trace, saved["insn_trace"])
-            self.assertEqual(Path(trace["path"]), folder / "insn/code.log")
-            self.assertEqual(trace["limit"], options.get("limit", 10_000))
+            if "compression" in options:
+                self.assertEqual(trace["compression"], "gzip")
+                self.assertEqual(Path(trace["path"]), folder / "insn/code.log.gz")
+            else:
+                self.assertNotIn("compression", trace)
+                self.assertEqual(Path(trace["path"]), folder / "insn/code.log")
+            self.assertEqual(trace["limit"], options.get("limit", 0))
             monitor = (folder / "monitor").stat()
             insn = (folder / "insn").stat()
             self.assertEqual((insn.st_mode, insn.st_uid, insn.st_gid),
@@ -271,6 +340,12 @@ class CaseTest(unittest.TestCase):
         for source in (library, dex):
             shutil.copyfile(source, case / "inputs" / source.name)
         settings.update(library=library.name, dex_loader=dex.name)
+        for options in ({}, dict(limit=0), dict(limit=(1 << 64) - 1)):
+            with self.subTest(options=options):
+                trace = run(options)["insn_trace"]
+                self.assertGreater(trace["lines"], 2)
+                self.assertIs(trace["limit_reached"], False)
+
         capped = run(dict(limit=2))
         self.assertEqual(capped["jni_registered"], 2)
         self.assertEqual(capped["jni_diagnostics"], 0)
@@ -280,6 +355,15 @@ class CaseTest(unittest.TestCase):
         code = Path(trace["path"])
         first, _ = code.read_bytes().splitlines()
         offset = int(first.split(b"\t")[2], 16)
+        compressed = run(dict(limit=2, compression="gzip"))["insn_trace"]
+        self.assertEqual(compressed["lines"], 2)
+        self.assertTrue(compressed["has_records"] and compressed["limit_reached"])
+        compressed_code = Path(compressed["path"])
+        self.assertEqual({p.name for p in compressed_code.parent.iterdir()},
+                         {"code.log.gz", "threads.tsv.gz", "bl.log.gz", "rw.log.gz"})
+        with gzip.open(compressed_code, "rb") as stream:
+            self.assertEqual(int(stream.readline().split(b"\t")[2], 16), offset)
+
         selected = run(dict(offset=offset, size=4))["insn_trace"]
         self.assertTrue(selected["has_records"])
         self.assertFalse(selected["limit_reached"])
@@ -288,9 +372,10 @@ class CaseTest(unittest.TestCase):
         self.assertEqual({int(row.split(b"\t")[2], 16) for row in rows}, {offset})
 
         # The first ELF header word belongs to the SO but cannot execute.
-        empty = run(dict(offset=0, size=4))["insn_trace"]
-        self.assertEqual(empty["lines"], 0)
-        self.assertFalse(empty["has_records"] or empty["limit_reached"])
+        for options in (dict(offset=0, size=4), dict(offset=0, size=4, compression="gzip")):
+            empty = run(options)["insn_trace"]
+            self.assertEqual(empty["lines"], 0)
+            self.assertFalse(empty["has_records"] or empty["limit_reached"])
         outside = run(dict(offset=1 << 40, size=4), expected=1)
         self.assertNotEqual(outside["worker_exit"], 0)
         self.assertIn("error", outside["insn_trace"])

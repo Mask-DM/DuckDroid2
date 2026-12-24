@@ -95,7 +95,8 @@ void Usage()
 		"                      [--filesystem-write-root DIR] [--property-file PATH]\n"
 		"                      [--art-worker EXEC [--art-worker-arg ARG]...]\n"
 		"                      [--trace FILE] [--init-monitor DIR] [--wall-time-ns N] [--monotonic-time-ns N]\n"
-		"                      [--insn-trace EMPTY_DIR [--insn-limit N] [--insn-offset N --insn-size N]]\n"
+		"                      [--insn-trace EMPTY_DIR [--insn-gzip] [--insn-limit N] [--insn-offset N --insn-size N]]\n"
+		"                      (no instruction count limit when N is zero or --insn-limit is omitted)\n"
 		"   or: duckemu_worker --installed-art BOOTCLASSPATH_FILE --apk-install FILE\n"
 		"                      --filesystem-root DIR ... --linker-config FILE --property-file FILE\n"
 		"                      [--init-so --library PATH_OR_NAME --rom-libc PATH [--art-on-demand] [--art-dex-only]]\n"
@@ -292,6 +293,7 @@ struct Arguments
 	std::string trace;
 	std::string init_monitor;
 	std::string insn_directory;
+	bool insn_gzip = false;
 	std::optional<uint64_t> insn_limit, insn_offset, insn_size;
 	std::string instance_exec;
 	uint32_t instances = 1;
@@ -694,6 +696,15 @@ bool ParseArguments(int argc, char **argv, Arguments *arguments)
 			}
 			dir = argv[++index];
 		}
+		else if (argument == "--insn-gzip")
+		{
+			if (arguments->insn_gzip)
+			{
+				std::fprintf(stderr, "worker: --insn-gzip may only be given once\n");
+				return false;
+			}
+			arguments->insn_gzip = true;
+		}
 		else if (argument == "--insn-limit" || argument == "--insn-offset" || argument == "--insn-size")
 		{
 			auto &field = argument == "--insn-limit" ? arguments->insn_limit :
@@ -795,16 +806,11 @@ bool Validate(const Arguments &arguments)
 		std::fprintf(stderr, "worker: --init-monitor requires --init-so\n");
 		return false;
 	}
-	if (!arguments.insn_directory.empty() || arguments.insn_limit || arguments.insn_offset || arguments.insn_size)
+	if (!arguments.insn_directory.empty() || arguments.insn_gzip || arguments.insn_limit || arguments.insn_offset || arguments.insn_size)
 	{
 		if (arguments.insn_directory.empty() || !arguments.init_so_mode)
 		{
 			std::fprintf(stderr, "worker: instruction recording requires --init-so --insn-trace DIR\n");
-			return false;
-		}
-		if (arguments.insn_limit && (*arguments.insn_limit == 0 || *arguments.insn_limit > 1000000))
-		{
-			std::fprintf(stderr, "worker: --insn-limit must be in 1..1000000\n");
 			return false;
 		}
 		if (arguments.insn_offset.has_value() != arguments.insn_size.has_value() ||
@@ -1488,6 +1494,7 @@ int RunInstance(const Arguments &arguments)
 	{
 		auto &trace = config.insn_trace.emplace();
 		trace.directory = arguments.insn_directory;
+		trace.gzip = arguments.insn_gzip;
 		trace.offset = arguments.insn_offset.value_or(0);
 		trace.size = arguments.insn_size.value_or(0);
 		if (arguments.insn_limit) trace.limit = *arguments.insn_limit;
