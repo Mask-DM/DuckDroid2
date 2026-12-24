@@ -96,6 +96,13 @@ class ScalarTraceTest(unittest.TestCase):
                     "index": index, "kind": "writes", "registers": [register],
                     "left_offset": offset, "right_offset": offset,
                 })
+                aligned = self.trace("diff", mixed, changed, "--by-thread", "--register", register)
+                self.assertEqual(aligned["schedule_differences"], 0)
+                self.assertEqual(aligned["global_first_difference"], diff["first_difference"])
+                thread, = aligned["threads"]
+                self.assertEqual(thread["first_difference"], dict(diff["first_difference"],
+                                                                  left_index=index, right_index=index))
+                self.assertEqual(thread["write_differences"], 1 if register == "W3" else 6)
                 detail = self.trace("diff", mixed, changed, "--register", register, "--show-values")
                 self.assertEqual(detail["first_difference"]["values"], {
                     register: {"left": "0xffff8000", "right": "0xffff8001"}

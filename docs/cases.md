@@ -153,7 +153,26 @@ python3 -B "$DUCK" trace diff "$LEFT" "$RIGHT" --register W0 --show-values
 
 默认只报告发生差异的寄存器名。需要核实算术结果时，加 `--register W0 --show-values`。首个差异为 `writes` 时，`first_difference.values.W0.left` 和 `right` 给出该条指令写入的十六进制值。`null` 表示这一侧没有记录到写入，`"0x0"` 表示写入了零。仅列出显式选择且有差异的寄存器。`--show-values` 必须配合 `--register`，不能配合 `--writes`。首个差异为偏移或长度时没有 `values`。源码仓库 `docs/scalar-vm.md` 提供可复跑的数组运算示例。
 
-比较前自行核对库摘要、跟踪范围、线程顺序和上限。工具不匹配线程，不校正寄存器里的指针，也不从相同偏移推断指令编码相同。只观察到了同一段前缀时，结论只覆盖这段前缀。原始记录可能含私有数据，留在当前案例。另有 `threads.tsv` 记录线程切换，`bl.log` 记录区间外调用，`rw.log` 记录访存快照。记录范围和文件语义详见源码仓库的 `docs/runtime-contract.md`。
+比较前自行核对库摘要、跟踪范围、线程顺序和上限。默认按全局序号配对。工具不校正寄存器里的指针，也不从相同偏移推断指令编码相同。只观察到了同一段前缀时，结论只覆盖这段前缀。原始记录可能含私有数据，留在当前案例。另有 `threads.tsv` 记录线程切换，`bl.log` 记录区间外调用，`rw.log` 记录访存快照。记录范围和文件语义详见源码仓库的 `docs/runtime-contract.md`。
+
+## 按线程比较
+
+两次运行中同一线程的步骤可能相同，线程之间的穿插顺序却不同。例如左侧依次为 A0、B0、A1，右侧为 B0、A0、A1。按全局序号会把 A0 和 B0 配对。加 `--by-thread` 后，工具在两侧依次比较 A0 和 A0、A1 和 A1、B0 和 B0。先确认同一数值 TID 在两次运行中的角色可比。工具不会自动识别角色、重映射 TID 或区分复用同一编号的线程。
+
+```sh
+python3 -B "$DUCK" trace diff "$LEFT" "$RIGHT" --by-thread
+python3 -B "$DUCK" trace diff "$LEFT" "$RIGHT" --by-thread --writes
+python3 -B "$DUCK" trace diff "$LEFT" "$RIGHT" --by-thread --register W0 --show-values
+```
+
+| 需要判断什么 | 读取哪些字段 |
+|---|---|
+| 全局顺序何时不同 | `first_schedule_difference` 给出首个线程号不同的全局序号及两侧 TID。`schedule_differences` 统计对应位置的线程号不同或单侧缺行的条数。实际线程切换次数另从各自切换表统计 |
+| 原来逐行比较会看到什么 | `global_first_difference` 与同参数的默认比较一致。`global_offset_differences` 只计两侧都有记录且偏移不同的位置 |
+| 对齐后是否仍有差异 | `equal` 表示本次选定的比较项在所有同号线程内均一致。`threads` 按 TID 升序列出各自的 `left_instructions`、`right_instructions`、偏移不同条数 `offset_differences` 和单侧多出的条数 `unpaired` |
+| 写入从哪里开始不同 | `write_differences` 只统计同偏移且所选写入有差异的指令条数。未开启写入比较时为 `null`。每线程的 `first_difference.index` 是线程内序号，`left_index` 与 `right_index` 是两侧原始全局序号，缺行一侧为 `null`。所有序号从零起算 |
+
+此模式要求每个目录都有 `threads.tsv` 或 `threads.tsv.gz`，压缩方式与该目录的指令文件相同。两侧目录可使用不同压缩方式。切换表必须从序号零开始，标记严格递增且不能超出指令范围。每个后续标记必须切换到不同的 TID。小幅错位只缓存尚未配对的记录。积压达到整块时使用私有临时 SQLite 数据库，已消费的块可复用，结束时自动清理。临时空间不足会报错。两侧文件均检查至末尾，格式检查无法识别所有整行缺失，仍需核对运行清单。
 
 ## 保留或删除
 

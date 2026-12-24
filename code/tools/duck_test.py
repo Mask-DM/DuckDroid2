@@ -155,6 +155,129 @@ class InstructionTraceTest(unittest.TestCase):
             self.assertEqual(report["first_difference"], dict(index=1, kind="length", left_offset=x, right_offset=y))
             self.assertEqual(self.report("diff", a, b, *details)["first_difference"], report["first_difference"])
 
+    def threaded(self, directory, rows, compressed=False):
+        code, markers = [], []
+        previous = None
+        for index, (tid, offset, writes) in enumerate(rows):
+            if tid != previous:
+                markers.append(f"{index:x}\t{tid:#x}\n")
+                previous = tid
+            code.append(self.row(index, offset, writes=json.dumps(writes), base=0))
+        for name, lines in (("code.log", code), ("threads.tsv", markers)):
+            data = "".join(lines).encode("ascii")
+            if compressed:
+                (directory / (name + ".gz")).write_bytes(gzip.compress(data))
+            else:
+                (directory / name).write_bytes(data)
+
+    def test_thread_order_and_registers(self):
+        # A resumes after B on the left, while B runs to completion first on the right.
+        a, b = 0, 0xffffffff
+        first = (a, 0, {"W2": "0x1"})
+        other = (b, (1 << 64) - 4, {"W2": "0x21"})
+        self.threaded(self.left, (first, other, (a, 8, {"W2": "0x0", "X0": "0x54321"})))
+        self.threaded(self.right, (other, (a, 0, {"W2": "0x01"}), (a, 8, {})), True)
+        args = ("diff", self.left, self.right)
+        default = self.report(*args)
+        report = self.report(*args, "--by-thread")
+        self.assertTrue(report["equal"])
+        self.assertEqual(report["global_first_difference"], default["first_difference"])
+        self.assertEqual(report["first_schedule_difference"], dict(index=0, left_tid=a, right_tid=b))
+        self.assertEqual((report["global_offset_differences"], report["schedule_differences"]), (2, 2))
+        self.assertEqual([t["tid"] for t in report["threads"]], [a, b])
+        self.assertIsNone(report["threads"][0]["write_differences"])
+        writes = self.report(*args, "--by-thread", "--writes")
+        self.assertFalse(writes["equal"])
+        self.assertNotIn("0x54321", json.dumps(writes))
+        self.assertEqual(writes["threads"][0]["write_differences"], 1)
+        self.assertEqual(writes["threads"][0]["first_difference"]["registers"], ["W2", "X0"])
+        selected = self.report(*args, "--by-thread", "--register", "w2", "--show-values")
+        self.assertTrue(selected["threads"][1]["equal"])
+        self.assertEqual(selected["threads"][0]["first_difference"], dict(
+            index=1, left_index=2, right_index=2, kind="writes", left_offset="0x8", right_offset="0x8",
+            registers=["W2"], values={"W2": {"left": "0x0", "right": None}}))
+
+    def test_thread_lengths_and_global_order(self):
+        self.threaded(self.left, [(1, 0, {}), (2, 4, {}), (1, 8, {})])
+        self.threaded(self.right, [(1, 0, {}), (1, 4, {}), (3, 8, {})])
+        for x, y, missing in ((self.left, self.right, "right_index"), (self.right, self.left, "left_index")):
+            report = self.report("diff", x, y, "--by-thread")
+            self.assertFalse(report["equal"])
+            self.assertIsNone(report["global_first_difference"])
+            a, b, c = report["threads"]
+            self.assertEqual(a["offset_differences"], 1)
+            self.assertEqual(a["first_difference"]["index"], 1)
+            self.assertEqual({a["first_difference"][f"{side}_index"] for side in ("left", "right")}, {1, 2})
+            self.assertEqual(b["first_difference"]["kind"], "length")
+            self.assertIsNone(b["first_difference"][missing])
+            self.assertEqual((a["unpaired"], b["unpaired"], c["unpaired"]), (0, 1, 1))
+
+    def test_thread_queue_and_long_switches(self):
+        from unittest.mock import patch
+        # A small persistent lag should never spill already paired rows.
+        block = [(9, 4, {"X1": "0x12"})] * 18000
+        other = [(11, 8, {})] * 16
+        self.threaded(self.left, block + other)
+        self.threaded(self.right, other + block + [(12, 12, {})], True)
+        with patch("insn_report._THREAD_BLOCK", len(other) + 1), \
+                patch("sqlite3.connect", side_effect=AssertionError("unexpected spill")):
+            report = self.report("diff", self.left, self.right, "--writes", "--by-thread")
+            reverse = self.report("diff", self.right, self.left, "--writes", "--by-thread")
+        self.assertEqual(reverse["threads"][2]["first_difference"]["left_index"], 18016)
+        a, b, c = report["threads"]
+        self.assertTrue(a["equal"] and b["equal"])
+        self.assertEqual(c["first_difference"]["right_index"], 18016)
+        self.assertEqual(c["unpaired"], 1)
+        self.assertEqual((report["left_instructions"], report["right_instructions"]), (18016, 18017))
+
+    def test_thread_spill(self):
+        import sqlite3
+        from unittest.mock import patch
+        first = [(1, i * 4, {"X1": hex(i)}) for i in range(11)]
+        other = [(2, 8, {})] * 10
+        self.threaded(self.left, first + other)
+        self.threaded(self.right, other + first[:7] + [(1, 28, {})] + first[8:-1], True)
+        args = ("--by-thread", "--register", "X1", "--show-values")
+        with patch("insn_report._THREAD_BLOCK", 3):
+            for a, b, left, right in ((self.left, self.right, 7, 17), (self.right, self.left, 17, 7)):
+                thread, second = self.report("diff", a, b, *args)["threads"]
+                self.assertTrue(second["equal"])
+                self.assertEqual((thread["write_differences"], thread["unpaired"]), (1, 1))
+                diff = thread["first_difference"]
+                self.assertEqual((diff["index"], diff["left_index"], diff["right_index"]), (7, left, right))
+                self.assertEqual(diff["values"]["X1"], dict(left="0x7" if left == 7 else None,
+                                                           right="0x7" if right == 7 else None))
+            with patch("sqlite3.connect", side_effect=sqlite3.OperationalError("no space")):
+                error = self.report("diff", self.left, self.right, *args, expected=1)
+                self.assertIn("no space", error["error"])
+
+    def test_invalid_thread_table(self):
+        self.threaded(self.left, [(1, 4, {}), (2, 12, {})])
+        self.threaded(self.right, [(2, 8, {}), (3, 16, {})], True)
+        table = self.left / "threads.tsv"
+        valid = table.read_bytes()
+        args = ("diff", self.left, self.right, "--by-thread")
+        table.unlink()
+        self.assertIn("threads.tsv", self.report(*args, expected=1)["error"])
+        for tail in (b"", b"1\t0x0\n", b"0\t0x100000000\n", b"0\t0x1", b"0\t1\n", b"0\t0x1\n0\t0x2\n",
+                     b"0\t0x1\n1\t0x1\n", b"0\t0x1\n2\t0x2\n", valid + b"0\t0x3\n"):
+            table.write_bytes(tail)
+            self.assertIn("threads.tsv", self.report(*args, expected=1)["error"])
+        table.write_bytes(valid)
+        extra = self.left / "threads.tsv.gz"
+        extra.write_bytes(gzip.compress(valid))
+        self.assertIn("exactly one", self.report(*args, expected=1)["error"])
+        table.unlink()
+        self.assertIn("compression", self.report(*args, expected=1)["error"])
+        extra.unlink()
+        table.write_bytes(valid)
+        for name in ("threads.tsv.gz", "code.log.gz"):
+            path = self.right / name
+            saved = path.read_bytes()
+            path.write_bytes(saved[:-2])
+            self.assertIn(name, self.report(*args, expected=1)["error"])
+            path.write_bytes(saved)
+
     def test_register_filter_api(self):
         import insn_report
         for flags in (dict(registers=["Q0"]), dict(writes=True, registers=["X1"]), dict(show_values=True)):

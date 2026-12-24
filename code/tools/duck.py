@@ -214,7 +214,8 @@ def execute(args, report):
             report.update(insn_report.summary(args.directory))
         else:
             report.update(insn_report.compare(args.left, args.right, writes=args.writes,
-                                              registers=args.register, show_values=args.show_values))
+                                              registers=args.register, show_values=args.show_values,
+                                              by_thread=args.by_thread))
     elif args.action == "compare":
         from adb import compare
         args.out.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -289,6 +290,8 @@ def arguments(argv):
     diff = commands.add_parser("diff", help="Compare relative offsets in recorded order")
     diff.add_argument("left", type=Path, help="First directory containing exactly one of code.log or code.log.gz")
     diff.add_argument("right", type=Path, help="Second directory containing exactly one of code.log or code.log.gz")
+    diff.add_argument("--by-thread", action="store_true",
+                      help="Match numeric TIDs and compare within each thread, using threads.tsv[.gz]")
     values = diff.add_mutually_exclusive_group()
     values.add_argument("--writes", action="store_true", help="Also compare all recorded register writes")
     values.add_argument("--register", action="append", default=[], metavar="NAME",

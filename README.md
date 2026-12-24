@@ -5,6 +5,7 @@ DuckDroid2 是运行在 **x86_64 Linux** 上的 Android 15 ARM64 用户态模拟
 | 运行方式 | 需要准备的输入 |
 |---|---|
 | [从指令轨迹还原标量 VM 的 C 语义](docs/scalar-vm.md) | 单独运行需要 C17 编译器。完整对照使用框架、两个自编 ARM64 SO 和可选的指令跟踪 |
+| [按线程比较两份指令轨迹](docs/cases.md#按线程比较) | 两份已经结束的指令记录和各自的线程切换表。支持明文与 gzip |
 | [独立初始化 ARM64 SO](docs/cases.md) | 一套已构建的 Worker 和平台库。初次验证可用内置 liblog.so |
 | 校验 JNI 注册声明 | 以上构建产物和包含对应类的 DEX、APK 或 JAR |
 | 直接调用 APK、DEX 或 JAR 中的方法 | [ARM64 ART 与独立执行入口](#独立执行-dex-方法) |
