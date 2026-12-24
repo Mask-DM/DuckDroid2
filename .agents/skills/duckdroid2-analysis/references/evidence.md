@@ -1,8 +1,13 @@
 # 证据核对与复现实验
 
+## 接手时的两个反例
+
+- 平台演示库在 `timeout=120` 时通过。改为 `121` 后，各文件摘要不变，`changed_fields` 只有 `timeout`。可以报告曾在 120 秒预算下通过，不能称当前清单已通过。
+- 在同一输入路径换用另一份有效库，清单仍然相同。只有核对文件摘要才能看出 `changed_inputs` 中的 `library`。反过来，若两份输入一致而原运行失败，`match` 和 `result.ok=false` 可以同时成立。
+
 ## 判断独立 SO 的结束状态
 
-先看对应运行实例的 `case.json`、`result.json` 和 `stderr.log`。`case status` 的顶层 `ok` 说明状态查询是否成功，最近执行看 `result.ok`。未运行或未生成结果时不要补写成功或失败。
+先看对应运行实例的 `case.json`、`result.json` 和 `stderr.log`。`case status` 的顶层 `ok` 说明状态查询是否成功，所选执行看 `result.ok`。未运行或未生成结果时不要补写成功或失败。
 
 | 观测 | 能确认的范围 | 下一项能改变结论的检查 |
 |---|---|---|

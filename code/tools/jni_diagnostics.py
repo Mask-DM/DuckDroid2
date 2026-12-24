@@ -72,10 +72,19 @@ _FIELD_TYPE = re.compile(r"jni-field-type tid=(?P<tid>[0-9]+) operation=(?P<oper
                          r"owner=(?P<owner>.*?) receiver=(?P<receiver>.*)")
 
 
-def jni_evidence(folder, result):
-    """Summarize an existing standalone execution. Never infer a cause from adjacent log lines."""
+def validate_run_result(folder, result):
+    """A success record must agree with the standalone worker's completion fields."""
     if result.get("run_dir") != str(folder) or type(result.get("ok")) is not bool:
         raise ValueError("Run identity or status mismatch")
+    if result["ok"] and (result.get("finish") != "ok" or
+                         any(type(result.get(k)) is not int or result[k] != 0
+                             for k in ("jni_diagnostics", "worker_exit"))):
+        raise ValueError("Inconsistent successful run in result.json")
+
+
+def jni_evidence(folder, result):
+    """Summarize an existing standalone execution. Never infer a cause from adjacent log lines."""
+    validate_run_result(folder, result)
     expected = result.get("jni_diagnostics")
     has_count = "jni_diagnostics" in result
     if has_count and (type(expected) is not int or expected < 0):
@@ -122,8 +131,6 @@ def jni_evidence(folder, result):
                           r"remaining_us=([0-9]{1,20}) cleanup_us=[0-9]{1,20}\n", last)
     if not finish or finish[2] != result.get("finish"):
         raise ValueError("Missing or inconsistent final worker status in stderr.log")
-    if result["ok"] and (finish[2] != "ok" or not has_count or expected != 0 or result.get("worker_exit") != 0):
-        raise ValueError("Inconsistent successful run in result.json")
     if summary:
         state = dict(phase=finish[1], elapsed_us=int(finish[3]), remaining_us=int(finish[4]))
         requests = jni_requests([x.rstrip("\n") for x in (cleanup, summary, last)], state)

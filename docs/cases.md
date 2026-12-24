@@ -54,7 +54,32 @@ python3 -B "$DUCK" case run
 python3 -B "$DUCK" case status
 ```
 
-`--demo` 选择随套件构建的 ARM64 `liblog.so`。成功时 `worker_exit=0`、`jni_on_load=absent`、`jni_diagnostics=0`、`finish=ok`。此库没有 `JNI_OnLoad`，只验证加载、构造、监控与退出。再次 run 得到全新的目录。status 自身成功只说明读到了案例状态，最近一次执行看 `result.ok`。
+`--demo` 选择随套件构建的 ARM64 `liblog.so`。成功时 `worker_exit=0`、`jni_on_load=absent`、`jni_diagnostics=0`、`finish=ok`。此库没有 `JNI_OnLoad`，只验证加载、构造、监控与退出。再次 run 得到全新的目录。状态查询、输入核对与原执行各自有独立的结果。
+
+## 接手已有案例
+
+在指定案例中使用当前套件。默认选择最近一次运行，用户提供了运行编号时用 `--run-id` 直接选择那次记录。下例中的编号须替换为本案例 `runs/` 下的实际目录名。
+
+```sh
+python3 -B "$DUCK" case status --verify-inputs
+RUN_ID=20250101T120000.000000Z
+python3 -B "$DUCK" case status --run-id "$RUN_ID" --verify-inputs
+```
+
+先检查 `case_dir`、`kit` 和 `selected`。`latest` 始终指按编号排序最后的运行，`result` 和 `comparison` 属于 `selected`。`runs` 只统计符合运行编号格式的条目，其他条目数见 `ignored_entries`。指定记录缺失、路径为符号链接、结果目录不符或成功状态与退出码、结束状态、JNI 诊断冲突时，命令报错，不自动换用其他记录。
+
+| `comparison.state` | 已核实的范围 | AI 应如何处理 |
+|---|---|---|
+| `no_run` | 没有运行记录 | 仅能描述当前资料 |
+| `incomplete` | 所选目录没有 `result.json` | 保留该次记录，不能判定通过或失败 |
+| `different` | 清单或文件内容至少一处有差异 | 先列变化项，原结论只适用于所选记录 |
+| `not_verified` | 两份清单一致，文件内容未核对 | 需要关联当前输入时追加 `--verify-inputs` |
+| `unavailable` | 无法完成核对且没有已知差异 | 查看 `unavailable`，当前输入缺失时用 `case check` 查明原因 |
+| `match` | 清单、Worker、显式文件摘要一致 | 另查原结果和目录依赖，注明使用的是历史记录 |
+
+默认只按 JSON 字段比较两份 `case.json`，忽略排版和对象键顺序，保留类型、数组顺序和省略字段的差异。`--verify-inputs` 复用 `case check` 校验和摘要计算。`changed_fields` 与 `changed_inputs` 只列变化的顶层字段名和文件角色，`[]` 表示比较后未见差异，`null` 表示该项没有比较。即使已有差异，`unavailable` 仍列出无法核对的部分，包括当前或历史清单（`current_manifest`、`run_manifest`）及当前或已记录的文件摘要（`current_inputs`、`recorded_inputs`）。没有结果时只提供 `state`。
+
+`ok` 和退出码 0 表示查询完成。`result.ok` 仅描述原运行，`result=null` 表示没有结果。`match` 也可能对应一次失败的运行。目录树、隐式平台依赖、工具脚本和运行时行为未做等价性检查。查询不会执行库、追加运行或更改案例。
 
 ## 换成自己的 SO
 
@@ -139,7 +164,7 @@ python3 -B "$DUCK" case jni "$RUN_ID"
 
 ## AI 分析技能
 
-在选定案例中运行 `python3 -B "$DUCK" case status`。返回的 `analysis_skill` 是当前套件下 `.agents/skills/duckdroid2-analysis/SKILL.md` 的绝对路径，可交给 AI 只读使用。套件不带该文件时省略此字段。新案例的 `AGENTS.md` 也指向创建时的技能，切换套件后以当前查询为准。旧案例不需要重新创建，状态查询不会改写案例或触发运行。
+在选定案例中按[接手已有案例](#接手已有案例)核对所选记录。返回的 `analysis_skill` 是当前套件下 `.agents/skills/duckdroid2-analysis/SKILL.md` 的绝对路径，可交给 AI 只读使用。套件不带该文件时省略此字段。新案例的 `AGENTS.md` 也指向创建时的技能，切换套件后以当前查询为准。旧案例不需要重新创建，状态查询不会改写案例或触发运行。
 
 可直接要求 AI “读取 `analysis_skill` 指向的技能，只核对我指定的两次运行。先列出哪些条件相同，再找一条能区分两种解释的证据。报告实际观察、反例和剩余未知。” 已启用技能发现的环境也可用 `$duckdroid2-analysis`。技能复用 `duck.py`，没有第二套执行命令。
 

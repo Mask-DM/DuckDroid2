@@ -185,6 +185,124 @@ class CaseTest(unittest.TestCase):
         self.assertEqual((case / "AGENTS.md").read_text(encoding="utf-8"), original)
         self.assertFalse(list((case / "runs").iterdir()))
 
+    def test_status_distinguishes_current_inputs_from_history(self):
+        case = self.new("交接 演示", "--demo")
+        manifest = case / "case.json"
+        config = json.loads(manifest.read_bytes())
+        self.assertEqual(self.cli(case, "status")["comparison"]["state"], "no_run")
+        first = self.cli(case, "run")
+        folder = Path(first["run_dir"])
+        saved = (folder / "result.json").read_bytes()
+        # A reformat does not change the manifest. A plain query does not hash large files.
+        manifest.write_text(json.dumps(config, sort_keys=True))
+        status = self.cli(case, "status")
+        self.assertEqual(status["selected"], first["run_dir"])
+        self.assertEqual(status["comparison"]["state"], "not_verified")
+        self.assertIsNone(status["comparison"]["changed_inputs"])
+        same = self.cli(case, "status", "--verify-inputs")
+        self.assertEqual(same["comparison"]["state"], "match")
+        self.assertEqual(same["comparison"]["changed_inputs"], [])
+
+        manifest.write_text(json.dumps(dict(config, timeout=121)))
+        changed = self.cli(case, "status")
+        self.assertTrue(changed["result"]["ok"])
+        self.assertEqual(changed["comparison"]["state"], "different")
+        self.assertEqual(changed["comparison"]["changed_fields"], ["timeout"])
+        check = self.cli(case, "status", "--verify-inputs")
+        self.assertEqual(check["comparison"]["changed_inputs"], [])
+        self.assertEqual(check["comparison"]["state"], "different")
+
+        # Two valid platform libraries can occupy the same case path at different times.
+        lib = case / "inputs/platform.so"
+        shutil.copyfile(self.liblog, lib)
+        manifest.write_text(json.dumps(dict(config, library=lib.name)))
+        newer = self.cli(case, "run")
+        shutil.copyfile(self.liblog.with_name("libz.so"), lib)
+        actual = self.cli(case, "status", "--verify-inputs")
+        self.assertTrue(actual["result"]["ok"])
+        self.assertEqual(actual["comparison"]["changed_fields"], [])
+        self.assertEqual(actual["comparison"]["changed_inputs"], ["library"])
+        self.assertEqual(actual["comparison"]["state"], "different")
+        selected = self.cli(case, "status", "--run-id", folder.name, "--verify-inputs")
+        self.assertEqual(selected["latest"], newer["run_dir"])
+        self.assertEqual(selected["selected"], selected["result"]["run_dir"])
+        self.assertEqual(selected["selected"], str(folder))
+        self.assertEqual(selected["comparison"]["changed_fields"], ["library"])
+        self.assertEqual((folder / "result.json").read_bytes(), saved)
+        self.assertEqual(len(list((case / "runs").iterdir())), 2)
+
+    def test_status_incomplete_and_unavailable_evidence(self):
+        case = self.new("保留记录", "--demo")
+        folder = Path(self.cli(case, "run")["run_dir"])
+        saved = folder / "result.json"
+        result = json.loads(saved.read_bytes())
+        args = ("status", "--verify-inputs")
+        (case / "runs/notes.txt").write_text("not a run")
+        status = self.cli(case, *args)
+        self.assertEqual((status["runs"], status["latest"]), (1, str(folder)))
+        self.assertEqual(status["ignored_entries"], 1)
+        pending = case / "runs/99991231T235959.000000Z"
+        pending.mkdir()
+        missing = self.cli(case, *args)
+        self.assertIsNone(missing["result"])
+        self.assertEqual(missing["latest"], str(pending))
+        self.assertEqual(missing["comparison"]["state"], "incomplete")
+        specific = (*args, "--run-id", folder.name)
+        self.assertEqual(self.cli(case, *specific)["comparison"]["state"], "match")
+        self.cli(case, "status", "--run-id", expected=2)
+        self.cli(case, "status", "--run-id", "../" + folder.name, expected=2)
+        self.cli(case, "status", "--run-id", "20000101T000000.000000Z", expected=1)
+        (pending / "result.json").symlink_to(saved)
+        self.cli(case, *args, expected=1)
+        (pending / "result.json").unlink()
+        pending.rmdir()
+        pending.symlink_to(folder, target_is_directory=True)
+        self.cli(case, *args, expected=1)
+        pending.unlink()
+        saved.write_text(json.dumps(dict(result, run_dir=str(pending))))
+        self.cli(case, *args, expected=1)
+        for bad in (dict(finish="failed"), dict(worker_exit=1), dict(jni_diagnostics=2), dict(worker_exit=False)):
+            saved.write_text(json.dumps(dict(result, **bad)))
+            self.cli(case, *args, expected=1)
+            self.cli(case, "jni", folder.name, expected=1)
+        for bad in ({}, {"library": "0" * 64}, dict(result["inputs"], worker=1)):
+            saved.write_text(json.dumps(dict(result, inputs=bad)))
+            comparison = self.cli(case, *args)["comparison"]
+            self.assertEqual(comparison["state"], "unavailable")
+            self.assertIn("recorded_inputs", comparison["unavailable"])
+        saved.write_text(json.dumps(result))
+        (folder / "case.json").unlink()
+        comparison = self.cli(case, *args)["comparison"]
+        self.assertEqual(comparison["state"], "unavailable")
+        self.assertIn("run_manifest", comparison["unavailable"])
+        self.assertIsNone(comparison["changed_fields"])
+        (case / "case.json").write_text("{")
+        comparison = self.cli(case, *args)["comparison"]
+        self.assertIn("current_manifest", comparison["unavailable"])
+
+    def test_status_missing_input_keeps_result(self):
+        case = self.new("缺文件", "--demo")
+        manifest = case / "case.json"
+        lib = case / "inputs/renamed.so"
+        shutil.copyfile(self.liblog, lib)
+        config = dict(json.loads(manifest.read_bytes()), library=lib.name, jni_trace=True)
+        manifest.write_text(json.dumps(config))
+        result = self.cli(case, "run")
+        lib.unlink()
+        status = self.cli(case, "status", "--verify-inputs")
+        self.assertEqual(status["result"]["run_dir"], result["run_dir"])
+        self.assertTrue(status["result"]["ok"])
+        self.assertEqual(status["comparison"]["state"], "unavailable")
+        self.assertEqual(status["comparison"]["unavailable"], ["current_inputs"])
+        self.assertIsNone(status["comparison"]["changed_inputs"])
+        manifest.write_text(json.dumps(dict(config, jni_trace=1)))
+        # JSON booleans and integer fields must not compare equal.
+        changed = self.cli(case, "status", "--verify-inputs")["comparison"]
+        self.assertEqual(changed["state"], "different")
+        self.assertEqual(changed["changed_fields"], ["jni_trace"])
+        self.assertIn("current_inputs", changed["unavailable"])
+        self.assertFalse(lib.exists())
+
     def test_setup_boundaries(self):
         source = self.base / "source"
         (source / "code/tools").mkdir(parents=True)
@@ -261,6 +379,9 @@ class CaseTest(unittest.TestCase):
         self.assertNotEqual(result["worker_exit"], 0)
         self.assertIn(b"dex", (run / "stderr.log").read_bytes().lower())
         self.assertNotIn(b"initialized ", (run / "stdout.log").read_bytes())
+        status = self.cli(case, "status", "--verify-inputs")
+        self.assertEqual(status["comparison"]["state"], "match")
+        self.assertIs(status["result"]["ok"], False)
 
     def test_shared_and_nested_inputs(self):
         shared = self.base / "shared"
@@ -274,10 +395,15 @@ class CaseTest(unittest.TestCase):
         settings.update(library="@shared/liblog.so")
         config.write_text(json.dumps(settings), encoding="utf-8")
         self.cli(case, "check")
+        self.cli(case, "run")
+        self.assertEqual(self.cli(case, "status", "--verify-inputs")["comparison"]["state"], "match")
         settings["library"] = "@shared/../kit/liblog.so"
         config.write_text(json.dumps(settings), encoding="utf-8")
         self.cli(case, "check", expected=1)
         shared.rename(case / "inputs/shared")
+        settings["library"] = "@shared/liblog.so"
+        config.write_text(json.dumps(settings), encoding="utf-8")
+        self.assertEqual(self.cli(case, "status", "--verify-inputs")["comparison"]["state"], "unavailable")
         self.cli(self.root, "remove", case.name, expected=1)
         self.assertTrue((case / "inputs/shared/liblog.so").is_file())
         (case / "inputs/shared").rename(shared)

@@ -14,6 +14,13 @@ import sys
 ROOT = ".duckdroid-root.json"
 CASE = ".duckdroid-case.json"
 DIRS = ("inputs", "runs", "reports")
+RUN_ID = re.compile(r"[0-9]{8}T[0-9]{6}\.[0-9]{6}Z")
+
+
+def run_id(value):
+    if not RUN_ID.fullmatch(value):
+        raise ValueError("Expected a run ID from the current case")
+    return value
 
 
 def add_parser(sub):
@@ -27,7 +34,10 @@ def add_parser(sub):
     new.add_argument("--demo", action="store_true", help="Use the bundled ARM64 liblog.so")
     actions.add_parser("check", help="Validate the current case without running it")
     actions.add_parser("run", help="Initialize the SO once in a fresh run directory")
-    actions.add_parser("status", help="Show current case, latest recorded result and available analysis skill")
+    status = actions.add_parser("status", help="Compare the current manifest with one saved run without executing it")
+    status.add_argument("--run-id", type=run_id, help="Select an existing run ID instead of the latest run")
+    status.add_argument("--verify-inputs", action="store_true",
+                        help="Also compare SHA-256 of the worker and explicit input files, excluding directory trees")
     jni = actions.add_parser("jni", help="Summarize JNI diagnostics and observed exception states from one run")
     jni.add_argument("run_id", help="Run directory name within this case, e.g. 20250101T120000.000000Z")
     remove = actions.add_parser("remove", help="From the task root, preview removal of one case")
@@ -141,7 +151,9 @@ def create(path, demo, cli):
             f"唯一工作目录为 `{path}`。先核对 pwd，再读 case.json 和 reports/ 下的结论。"
             "不要更改工作目录标识、重新 setup、另建同名任务或自动选择其他目录。\n\n"
             f"{guidance}"
-            "1. 先用 `" + command + " status` 核对当前案例与最近一次结果。\n"
+            "1. 用 `" + command + " status --verify-inputs` 核对当前案例。指定历史记录时追加 `--run-id 运行编号`。"
+            "先核对 case_dir 和 selected，再分别看 comparison.state 和 result.ok。"
+            "输入匹配只覆盖清单、Worker 和显式文件。缺失记录时不回退到较早的成功结果。\n"
             "2. 原始输入放 inputs/，外部共享输入只读。根据已有证据更新 case.json。"
             "不要启动 APK、模拟器或额外服务，不伪造对象、返回值或方法体。\n"
             "3. 需要新执行时，依次执行 `" + command + " check` 和 `" + command + " run`。"
@@ -208,6 +220,89 @@ def preview(path, shared):
     return dict(files=files, bytes=size, confirm=digest.hexdigest()[:20])
 
 
+def shared_inputs(root, marker):
+    shared = marker.get("shared")
+    if shared:
+        if not isinstance(shared, dict) or not isinstance(shared.get("path"), str):
+            raise ValueError("Invalid shared input location")
+        selected = checked_dir(Path(shared["path"]))
+        if identity(selected) != shared or selected.is_relative_to(root) or root.is_relative_to(selected):
+            raise ValueError("Shared input identity mismatch")
+        return selected
+    return None
+
+
+def compare_run(path, folder, result, kit, marker, verify_inputs):
+    from case_runner import FILES, prepare
+
+    unavailable = []
+
+    def manifest(directory, name):
+        try:
+            return read(directory / "case.json")
+        except (OSError, ValueError, RuntimeError):
+            unavailable.append(name)
+            return None
+
+    current = manifest(path, "current_manifest")
+    previous = manifest(folder, "run_manifest")
+    fields = inputs = None
+    if current is not None and previous is not None:
+        # JSON type matters (in Python, True == 1). Ignore object order and whitespace.
+        fields = sorted(k for k in current.keys() | previous.keys()
+                        if k not in current or k not in previous or
+                        json.dumps(current[k], sort_keys=True) != json.dumps(previous[k], sort_keys=True))
+    if verify_inputs and current is not None and previous is not None:
+        recorded = result.get("inputs")
+        expected = {"worker", "library"} | (set(FILES) & previous.keys())
+        if (not isinstance(recorded, dict) or recorded.keys() != expected or
+                any(not isinstance(v, str) or not re.fullmatch("[0-9a-f]{64}", v) for v in recorded.values())):
+            unavailable.append("recorded_inputs")
+        else:
+            try:
+                _, actual = prepare(path / "inputs", current, kit, shared_inputs(path.parent, marker))
+            except (OSError, ValueError, RuntimeError):
+                # Keep the old result readable without echoing the current configuration.
+                unavailable.append("current_inputs")
+            else:
+                inputs = sorted(k for k in actual.keys() | recorded.keys() if actual.get(k) != recorded.get(k))
+    if fields or inputs:
+        state = "different"
+    elif unavailable:
+        state = "unavailable"
+    elif inputs is None:
+        state = "not_verified"
+    else:
+        state = "match"
+    return dict(state=state, changed_fields=fields, changed_inputs=inputs, unavailable=unavailable)
+
+
+def case_status(args, report, path, kit, marker):
+    from jni_diagnostics import validate_run_result
+
+    entries = list((path / "runs").iterdir())
+    runs = [entry for entry in entries if RUN_ID.fullmatch(entry.name)]
+    latest = max(runs, default=None)
+    selected = path / "runs" / args.run_id if args.run_id is not None else latest
+    report.update(runs=len(runs), ignored_entries=len(entries) - len(runs),
+                  latest=str(latest) if latest else None, selected=None, result=None)
+    skill = analysis_skill(kit)
+    if skill:
+        report["analysis_skill"] = str(skill)
+    if selected is None:
+        report["comparison"] = dict(state="no_run")
+        return
+    folder = checked_dir(selected)
+    report["selected"] = str(folder)
+    saved = folder / "result.json"
+    if not saved.exists() and not saved.is_symlink():
+        report["comparison"] = dict(state="incomplete")
+        return
+    result = read(saved)
+    validate_run_result(folder, result)
+    report.update(result=result, comparison=compare_run(path, folder, result, kit, marker, args.verify_inputs))
+
+
 def execute(args, report, kit, isolated_command):
     if not sys.platform.startswith("linux"):
         raise RuntimeError("Use Linux or WSL for case workspaces")
@@ -251,30 +346,13 @@ def execute(args, report, kit, isolated_command):
             checked_dir(path / name)
         if operation == "jni":
             from jni_diagnostics import jni_evidence
-            if not re.fullmatch(r"[0-9]{8}T[0-9]{6}\.[0-9]{6}Z", args.run_id):
-                raise ValueError("Expected a run ID from the current case")
-            folder = checked_dir(path / "runs" / args.run_id)
+            folder = checked_dir(path / "runs" / run_id(args.run_id))
             report.update(jni_evidence(folder, read(folder / "result.json")))
             return
         if operation == "status":
-            runs = sorted((path / "runs").iterdir())
-            report.update(runs=len(runs), latest=None)
-            skill = analysis_skill(kit)
-            if skill:
-                report["analysis_skill"] = str(skill)
-            if runs:
-                latest = checked_dir(runs[-1])
-                result = latest / "result.json"
-                report.update(latest=str(latest), result=read(result) if result.exists() else None)
+            case_status(args, report, path, kit, marker)
             return
-        shared = marker.get("shared")
-        if shared:
-            if not isinstance(shared, dict) or not isinstance(shared.get("path"), str):
-                raise ValueError("Invalid shared input location")
-            selected = checked_dir(Path(shared["path"]))
-            if identity(selected) != shared or selected.is_relative_to(root) or root.is_relative_to(selected):
-                raise ValueError("Shared input identity mismatch")
-            shared = selected
+        shared = shared_inputs(root, marker)
         config = read(path / "case.json")
         command, inputs = prepare(path / "inputs", config, kit, shared)
         report.update(inputs=inputs)
