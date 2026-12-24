@@ -146,10 +146,21 @@ class InstructionTraceTest(unittest.TestCase):
         self.assertEqual((result["left_instructions"], result["right_instructions"]), (2, 3))
         self.assertEqual(result["first_difference"], dict(index=1, kind="offset", left_offset="0x4",
                                                         right_offset="0x8"))
+        details = ("--register", "X1", "--show-values")
+        self.assertEqual(self.report("diff", self.left, self.right, *details)["first_difference"],
+                         result["first_difference"])
         right.write_text(self.row())
         for a, b, x, y in ((self.left, self.right, "0x4", None), (self.right, self.left, None, "0x4")):
             report = self.report("diff", a, b, "--writes")
             self.assertEqual(report["first_difference"], dict(index=1, kind="length", left_offset=x, right_offset=y))
+            self.assertEqual(self.report("diff", a, b, *details)["first_difference"], report["first_difference"])
+
+    def test_register_filter_api(self):
+        import insn_report
+        for flags in (dict(registers=["Q0"]), dict(writes=True, registers=["X1"]), dict(show_values=True)):
+            with self.subTest(flags=flags), self.assertRaises(ValueError):
+                insn_report.compare(self.left, self.right, **flags)
+        self.assertEqual(insn_report.selected_registers(False, ["x1", "X1"], True), {"X1"})
 
     def test_register_writes(self):
         (self.left / "code.log").write_text(self.row(writes='{"X0":"0x7101","W1":"0x1","SP":"0x0"}'))
@@ -163,6 +174,27 @@ class InstructionTraceTest(unittest.TestCase):
         result = self.report(*args, "--writes")
         self.assertEqual(result["first_difference"]["registers"], ["SP", "X0"])
         self.assertNotIn("0x7101", json.dumps(result))
+
+        shown = self.report(*args, "--show-values", "--register", "sp", "--register", "W1")
+        self.assertEqual(shown["first_difference"]["values"], {"SP": {"left": "0x0", "right": None}})
+        self.assertNotIn("0x7101", json.dumps(shown))
+        self.assertIsNone(self.report(*args, "--show-values", "--register", "W1")["first_difference"])
+
+    def test_selected_values_gzip(self):
+        (self.left / "code.log").write_text(self.row(writes='{"X0":"0xffffffffffffffff"}'))
+        right = self.right / "code.log.gz"
+        with gzip.open(right, "wt") as out:
+            out.write(self.row(writes='{"X0":"0x01","W3":"0x0"}'))
+        args = ("diff", self.left, self.right, "--register", "X0", "--register", "W3", "--show-values")
+        shown = self.report(*args)
+        self.assertEqual(shown["first_difference"]["values"], {
+            "X0": {"left": "0xffffffffffffffff", "right": "0x1"},
+            "W3": {"left": None, "right": "0x0"},
+        })
+        # Even a useful first difference does not make a truncated trace valid.
+        right.write_bytes(right.read_bytes()[:-4])
+        bad = self.report(*args, expected=1)
+        self.assertNotIn("first_difference", bad)
 
     def test_bad_input(self):
         self.report("summary", self.left, expected=1)
@@ -264,7 +296,8 @@ class InstructionTraceTest(unittest.TestCase):
             limited.execute("SELECT 1")
 
     def test_usage(self):
-        for flags in (["--register", "Q0"], ["--writes", "--register", "X0"]):
+        for flags in (["--register", "Q0"], ["--writes", "--register", "X0"],
+                      ["--show-values"], ["--writes", "--show-values"]):
             with self.subTest(flags=flags), contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit) as error:
                     duck.arguments(["trace", "diff", "left", "right", *flags])

@@ -1037,3 +1037,5 @@ add_executable(protocol_test unit/protocol/protocol_test.cpp)
 target_link_libraries(protocol_test PRIVATE duckemu_protocol duckemu_test_support)
 add_test(NAME protocol_test COMMAND protocol_test)
 duckemu_set_warnings(protocol_test)
+
+add_subdirectory(scalar_vm)

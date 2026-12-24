@@ -138,11 +138,14 @@ RIGHT=runs/第二次时间戳/insn
 python3 -B "$DUCK" trace summary "$LEFT"
 python3 -B "$DUCK" trace diff "$LEFT" "$RIGHT"
 python3 -B "$DUCK" trace diff "$LEFT" "$RIGHT" --register W0 --register X1
+python3 -B "$DUCK" trace diff "$LEFT" "$RIGHT" --register W0 --show-values
 ```
 
 每次先看 `result.json` 的 Worker 结束状态，再看 `insn_trace` 的 `path`、`lines`、`has_records` 和 `limit_reached`。`lines` 为零表示没有记录到所选范围内的指令。`limit` 为 0 表示不限条数，此时 `limit_reached` 始终为 `false`。达到正数上限时只停止记录，客体继续执行。条数恰好等于上限也会设置 `limit_reached`，仅凭它无法确定还有多少条未记录。初始化失败时可能留下部分轨迹，文件写入失败或被强制中止时不能把文件视为完整记录。
 
 离线命令读取 `insn/code.log` 或 `insn/code.log.gz`，参数传它的父目录。两者同时存在时拒绝自动选择。长轨迹需要留出足够的运行时间和磁盘空间。请在 Worker 结束后核对 gzip 文件尾和 `result.json`，写入中的 gzip 流可能尚未结束。`summary` 统计指令条数、不同偏移数和热点。`branches` 统计分支类指令的出现次数，包含调用和返回，条件分支即使没有跳转也会计入。不同偏移超过 65536 个时，使用 Python 标准库 SQLite 的私有临时数据库分批合并精确计数，结束时自动清理。临时磁盘用量随不同偏移数增长，无法写入时命令失败。`diff` 按记录顺序对比模块内偏移，`--writes` 还对比所有已记录的寄存器写入，或用可重复的 `--register` 指定寄存器。`W0` 与 `X0` 区分。`first_difference.index` 从零开始，类别为 `offset`、`writes` 或 `length`。比较成功时退出码为 0，有无差异看 `equal`。空文件、格式错误、单行超过 4096 字节或读取失败返回 1，用法错误返回 2。
+
+默认只报告发生差异的寄存器名。需要核实算术结果时，加 `--register W0 --show-values`。首个差异为 `writes` 时，`first_difference.values.W0.left` 和 `right` 给出该条指令写入的十六进制值。`null` 表示这一侧没有记录到写入，`"0x0"` 表示写入了零。仅列出显式选择且有差异的寄存器。`--show-values` 必须配合 `--register`，不能配合 `--writes`。首个差异为偏移或长度时没有 `values`。源码仓库 `docs/scalar-vm.md` 提供可复跑的数组运算示例。
 
 比较前自行核对库摘要、跟踪范围、线程顺序和上限。工具不匹配线程，不校正寄存器里的指针，也不从相同偏移推断指令编码相同。只观察到了同一段前缀时，结论只覆盖这段前缀。原始记录可能含私有数据，留在当前案例。另有 `threads.tsv` 记录线程切换，`bl.log` 记录区间外调用，`rw.log` 记录访存快照。记录范围和文件语义详见源码仓库的 `docs/runtime-contract.md`。
 

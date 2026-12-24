@@ -4,6 +4,7 @@ DuckDroid2 是运行在 **x86_64 Linux** 上的 Android 15 ARM64 用户态模拟
 
 | 运行方式 | 需要准备的输入 |
 |---|---|
+| [从指令轨迹还原标量 VM 的 C 语义](docs/scalar-vm.md) | 单独运行需要 C17 编译器。完整对照使用框架、两个自编 ARM64 SO 和可选的指令跟踪 |
 | [独立初始化 ARM64 SO](docs/cases.md) | 一套已构建的 Worker 和平台库。初次验证可用内置 liblog.so |
 | 校验 JNI 注册声明 | 以上构建产物和包含对应类的 DEX、APK 或 JAR |
 | 直接调用 APK、DEX 或 JAR 中的方法 | [ARM64 ART 与独立执行入口](#独立执行-dex-方法) |
@@ -13,6 +14,12 @@ DuckDroid2 是运行在 **x86_64 Linux** 上的 Android 15 ARM64 用户态模拟
 **使用范围**　原生客体为 Android 15 ARM64（API 35）。仓库包含引擎、运行时、工具和测试源码。AOSP 源码、Android 系统镜像与私有应用均需自行准备。若只想验证基本执行，可以在[构建](#构建)后直接运行生成的 liblog.so，无需挂载系统镜像。
 
 [独立 SO 工作指南](docs/cases.md) · [构建与运行](#构建) · [运行测试](#测试) · [目录说明](docs/目录说明.md) · [运行时契约](docs/runtime-contract.md) · [依赖与许可](THIRD_PARTY_NOTICES.md)
+
+## 实战　同一串 VM 指令为什么得到两个结果
+
+[可运行的 C 源码](code/tests/scalar_vm/)包括标量解释器、三段算术程序和相应的普通 C 写法。用同一个条件槽执行选择和分支，初始高位改变时，VM 仍执行相同的四步，返回值却会从 `0` 变成 `1`。数组示例展示如何定位第一条写入不同数值的 ARM64 指令。
+
+[实战指南](docs/scalar-vm.md)从一条 C17 编译命令开始。完整示例把还原的 C 编成 ARM64 SO，由 DuckDroid2 加载执行，逐步对照宿主 C，并用独立编写的汇编库核对 313 组输入。适合从[接手清单](docs/scalar-vm.md#ai-接手清单)继续分析。
 
 ## 第一次运行独立 SO
 
@@ -472,7 +479,7 @@ MCP 系统调用摘要中的 `scope=mcp_instance_only` 表示只统计当前服�
 
 ## 测试
 
-测试默认关闭。用下列命令在独立目录构建并执行全部已注册测试。
+测试默认关闭。用下列命令在独立目录构建并执行全部已注册测试。[标量 VM 实战](docs/scalar-vm.md)可用 `ctest --test-dir build-check -L scalar_vm --output-on-failure` 单独验证。开启 `DUCKEMU_ENABLE_TRACE` 后还会执行轨迹验收。
 
 ```sh
 cmake -S code -B build-check -G Ninja -DCMAKE_BUILD_TYPE=Release \

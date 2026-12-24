@@ -169,8 +169,19 @@ def summary(directory):
                     hot_offsets=top("hits"), hot_branches=top("branches"))
 
 
-def compare(left, right, *, writes=False, registers=()):
-    selected = set(registers)
+def selected_registers(writes, registers, show_values):
+    selected = {name.upper() for name in registers}
+    if not selected <= REGISTERS:
+        raise ValueError("--register expects X0-X28, W0-W30, FP, LR or SP")
+    if writes and selected:
+        raise ValueError("--writes and --register are mutually exclusive")
+    if show_values and not selected:
+        raise ValueError("--show-values requires at least one --register")
+    return selected
+
+
+def compare(left, right, *, writes=False, registers=(), show_values=False):
+    selected = selected_registers(writes, registers, show_values)
     first = None
     left_count = right_count = 0
     with _open(left) as a, _open(right) as b:
@@ -196,5 +207,12 @@ def compare(left, right, *, writes=False, registers=()):
                          right_offset=hex(y[0]) if y else None)
             if kind == "writes":
                 first["registers"] = changed
+                if show_values:
+                    # An absent write is distinct from a recorded zero.
+                    first["values"] = {
+                        name: {"left": hex(x[2][name]) if name in x[2] else None,
+                               "right": hex(y[2][name]) if name in y[2] else None}
+                        for name in changed
+                    }
     return dict(equal=first is None, first_difference=first, left_instructions=left_count,
                 right_instructions=right_count, writes=writes, registers=sorted(selected))
