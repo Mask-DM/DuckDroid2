@@ -763,6 +763,9 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME "${test_name}" COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/../tools/${tool}_test.py")
   endforeach()
+  add_test(NAME case_workspace COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/../tools/case_test.py" "${CMAKE_BINARY_DIR}/duck.py")
+  set_tests_properties(case_workspace PROPERTIES TIMEOUT 90)
   add_test(NAME android_so_initialize
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/../tools/adb/android_so_initialize_test.py")
   add_dependencies(10g_apk_install duckemu_worker jni_optional_class jni_art_construct)

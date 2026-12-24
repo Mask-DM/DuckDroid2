@@ -342,13 +342,15 @@ add_executable(duckemu_mcp tools/mcp/main.cpp
 target_link_libraries(duckemu_mcp PRIVATE ${case_libs} duckemu_mcp_core)
 add_dependencies(duckemu_mcp duckemu_worker)
 # The installed_art case invokes only this packaged installation entry point.
-foreach(module apk_install apk_module apk_manifest android_environment)
-  configure_file("tools/mcp/${module}.py" "mcp/${module}.py" COPYONLY)
-endforeach()
-foreach(tool duck.py mcp/VerifiedArchive.java art/dex.py art/exit_diagnostics.py adb/activity.py adb/art_peer.py adb/emulator.py adb/observe.py
-             adb/compare.py adb/jni_flow.py adb/method_trace.py adb/observation_html.py trace_viewer/cortex.py)
+set(duck_tools
+  duck.py case_workspace.py case_runner.py
+  mcp/apk_install.py mcp/apk_module.py mcp/apk_manifest.py mcp/android_environment.py mcp/VerifiedArchive.java
+  art/dex.py art/exit_diagnostics.py adb/activity.py adb/art_peer.py adb/emulator.py adb/observe.py
+  adb/compare.py adb/jni_flow.py adb/method_trace.py adb/observation_html.py trace_viewer/cortex.py)
+foreach(tool IN LISTS duck_tools)
   configure_file("tools/${tool}" "${tool}" COPYONLY)
 endforeach()
+include(cmake/Standalone.cmake)
 duckemu_set_warnings(duckemu_mcp)
 
 # A static-only build must reject --installed-art even when the regular

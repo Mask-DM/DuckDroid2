@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Run a DEX method, manage an emulator, observe an APK or inspect KTR files."""
+"""Manage standalone SO cases, run DEX methods, observe APKs or inspect KTR files."""
 
 import argparse
 import json
@@ -200,7 +200,14 @@ def run_art(args, report):
 
 
 def execute(args, report):
-    if args.action == "compare":
+    if args.action == "case":
+        from case_workspace import execute as execute_case
+        mask = os.umask(0o077)
+        try:
+            execute_case(args, report, HERE, isolated_command)
+        finally:
+            os.umask(mask)
+    elif args.action == "compare":
         from adb import compare
         args.out.mkdir(mode=0o700, parents=True, exist_ok=False)
         report["observation_dir"] = str(args.out)
@@ -247,6 +254,8 @@ def arguments(argv):
     sub = parser.add_subparsers(dest="action", required=True)
     from adb import compare, emulator, observe
     from art import dex
+    import case_workspace
+    case_workspace.add_parser(sub)
     dex.add_parser(sub)
     compare.add_parser(sub)
     emulator.add_parser(sub)
@@ -273,6 +282,8 @@ def arguments(argv):
         trace.add_argument("--cli", required=True, help="Path to Cortex CLI")
         trace.add_argument("--timeout", type=int, default=60)
     args = parser.parse_args(argv)
+    if args.action == "case":
+        return args
     if args.action == "compare":
         compare.validate(args, parser)
         return args
@@ -310,7 +321,7 @@ def main(argv=None):
         report["ok"] = True
     except (OSError, ValueError, RuntimeError, KeyError, ImportError,
             zipfile.BadZipFile, zlib.error, struct.error) as error:
-        report["error"] = str(error)[:512]
+        report.update(ok=False, error=str(error)[:512])
     report["total_ms"] = round((time.monotonic() - start) * 1000)
     if "observation_dir" in report:
         try:
@@ -323,7 +334,7 @@ def main(argv=None):
         elif "methods" in report:
             report["methods"].pop("events", None)
         report.pop("library_events", None)
-    print(json.dumps(report, ensure_ascii=True))
+    print(json.dumps(report, ensure_ascii=args.action != "case"))
     return 0 if report["ok"] else 1
 
 

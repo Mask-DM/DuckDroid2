@@ -1,0 +1,257 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""A task root contains direct child cases. Only setup accepts an output path."""
+
+from contextlib import contextmanager
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import sys
+
+ROOT = ".duckdroid-root.json"
+CASE = ".duckdroid-case.json"
+DIRS = ("inputs", "runs", "reports")
+
+
+def add_parser(sub):
+    case = sub.add_parser("case", help="Manage standalone SO cases outside the framework (Linux/WSL)")
+    actions = case.add_subparsers(dest="operation", required=True)
+    setup = actions.add_parser("setup", help="Create a new, dedicated task root")
+    setup.add_argument("root", type=Path, help="Absolute new directory, with an existing parent")
+    setup.add_argument("--shared", type=Path, help="Separate, existing read-only input directory")
+    new = actions.add_parser("new", help="From the task root, create one case")
+    new.add_argument("name")
+    new.add_argument("--demo", action="store_true", help="Use the bundled ARM64 liblog.so")
+    actions.add_parser("check", help="Validate the current case without running it")
+    actions.add_parser("run", help="Initialize the SO once in a fresh run directory")
+    actions.add_parser("status", help="Show current case and latest recorded result")
+    remove = actions.add_parser("remove", help="From the task root, preview removal of one case")
+    remove.add_argument("name")
+    remove.add_argument("--confirm", help="Confirm the exact preview, including inputs and reports")
+
+
+def save(path, data):
+    with path.open("x", encoding="utf-8") as stream:
+        json.dump(data, stream, ensure_ascii=False, indent=2)
+        stream.write("\n")
+
+
+def read(path):
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 1024 * 1024:
+        raise ValueError(f"Expected a local JSON file at {path}. Check your working directory.")
+
+    def unique(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError(f"Duplicate key in {path.name}: {key}")
+            result[key] = value
+        return result
+
+    data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected an object in {path}")
+    return data
+
+
+def identity(path):
+    info = path.stat()
+    return dict(path=str(path), device=info.st_dev, inode=info.st_ino)
+
+
+def checked_dir(path):
+    if not path.is_absolute() or path.resolve(strict=True) != path or not path.is_dir():
+        raise ValueError(f"Expected an absolute, unlinked directory: {path}")
+    return path
+
+
+def check_location(path):
+    for folder in (path, *path.parents):
+        if ((folder / "CMakeCache.txt").exists() or (folder / "duckemu_worker").exists()
+                or (folder / "code/tools/duck.py").exists() or (folder / ROOT).exists()
+                or (folder / CASE).exists() or (folder / ".git").exists()):
+            raise ValueError(f"Place the task root outside checkouts, builds, kits and other cases: {folder}")
+
+
+def setup(path, shared, cli):
+    if not path.is_absolute() or not path.name or path.name in (".", ".."):
+        raise ValueError("Use an absolute path to a new directory")
+    checked_dir(path.parent)
+    check_location(path.parent)
+    if shared:
+        checked_dir(shared)
+        if shared.parent == shared:
+            raise ValueError("Select a dedicated shared input directory")
+        if path.is_relative_to(shared) or shared.is_relative_to(path):
+            raise ValueError("Shared inputs and task root must be disjoint")
+        check_location(shared)
+    path.mkdir(mode=0o711)
+    try:
+        if os.geteuid() == 0:
+            path.chmod(0o711)
+        save(path / ROOT, dict(version=1, root=identity(path), shared=identity(shared) if shared else None))
+        (path / "AGENTS.md").write_text(
+            "# DuckDroid2 任务根目录\n\n"
+            "本目录只管理案例。进入用户指定的直接子目录后先读其中的 AGENTS.md。"
+            "未指定新任务时不创建目录。保留旧案例，不自动清理。"
+            "只有用户明确指定案例并要求删除时才可确认删除。\n\n"
+            f"新建案例使用 `python3 -B {shlex.quote(str(cli))} case new '案例名'`。\n", encoding="utf-8")
+        (path / ROOT).chmod(0o600)
+    except OSError:
+        for name in (ROOT, "AGENTS.md"):
+            (path / name).unlink(missing_ok=True)
+        path.rmdir()
+        raise
+
+
+def case_path(root, name):
+    if not re.fullmatch(r"[\w][\w .-]{0,95}", name) or name.endswith((" ", ".")):
+        raise ValueError("Use a single case name, starting with a letter, digit or underscore")
+    return root / name
+
+
+def create(path, demo, cli):
+    path.mkdir(mode=0o711)
+    try:
+        if os.geteuid() == 0:
+            path.chmod(0o711)
+        for name in DIRS:
+            (path / name).mkdir(mode=0o700)
+            if os.geteuid() == 0 and name != "reports":
+                (path / name).chmod(0o711)
+        save(path / CASE, dict(version=1, case=identity(path), root=identity(path.parent)))
+        save(path / "case.json", dict(package="org.duckdroid.platform" if demo else "org.example.app",
+                                      library="@platform/liblog.so" if demo else "target.so", timeout=120))
+        command = "python3 -B " + shlex.quote(str(cli)) + " case"
+        (path / "AGENTS.md").write_text(
+            f"# 当前案例　{path.name}\n\n"
+            f"唯一工作目录为 `{path}`。先核对 pwd，再读 case.json 和 reports/ 下的结论。"
+            "不要更改工作目录标识、重新 setup、另建同名任务或自动选择其他目录。\n\n"
+            "1. 先用 `" + command + " status` 核对当前案例与最近一次结果。\n"
+            "2. 原始输入放 inputs/，外部共享输入只读。根据已有证据更新 case.json。"
+            "不要启动 APK、模拟器或额外服务，不伪造对象、返回值或方法体。\n"
+            "3. 依次执行 `" + command + " check` 和 `" + command + " run`。"
+            "每次只改一个条件。保留 runs/ 中的原始记录，结论写入 reports/。\n"
+            "4. 分开记录 JNI_OnLoad 返回、严格验收、后续调用和未验证项。"
+            "发现框架缺陷时，在 reports/ 写中性复现条件和预期，明确获准后在独立源码会话修复。"
+            "本工作区不改框架、构建、其他案例或共享数据，不提交私有材料，不自行删除案例。\n",
+            encoding="utf-8")
+    except OSError:
+        shutil.rmtree(path)
+        raise
+
+
+@contextmanager
+def locked(path):
+    import fcntl
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError(f"Case is in use: {path}") from None
+        yield
+    finally:
+        os.close(fd)
+
+
+def preview(path, shared):
+    # A change between preview and confirmation (including a new run) invalidates the token.
+    digest = hashlib.sha256()
+    size = files = 0
+    with Path("/proc/self/mountinfo").open(encoding="utf-8", errors="surrogateescape") as mounts:
+        for line in mounts:
+            mount = Path(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), line.split()[4]))
+            if mount.is_relative_to(path):
+                raise ValueError(f"Refusing removal across a mount at {mount}")
+
+    def fail(error):
+        raise error
+
+    for directory, dirs, names in os.walk(path, onerror=fail):
+        dirs.sort()
+        current = Path(directory)
+        if shared and identity(current)["inode"] == shared["inode"] and current.stat().st_dev == shared["device"]:
+            raise ValueError(f"Refusing removal of shared inputs: {current}")
+        protected = {ROOT, ".git", "CMakeCache.txt", "duckemu_worker"}
+        if current != path:
+            protected.add(CASE)
+        if protected.intersection(dirs + names) or (current / "code/tools/duck.py").exists():
+            raise ValueError(f"Refusing removal with a nested project: {current}")
+        for name in ["", *dirs, *sorted(names)]:
+            item = current / name
+            info = item.lstat()
+            if item.is_symlink():
+                raise ValueError(f"Refusing removal with a symlink: {item}")
+            digest.update(repr((str(item), info.st_ino, info.st_size, info.st_ctime_ns)).encode())
+            if name and name not in dirs:
+                size += info.st_size
+                files += 1
+    return dict(files=files, bytes=size, confirm=digest.hexdigest()[:20])
+
+
+def execute(args, report, kit, isolated_command):
+    if not sys.platform.startswith("linux"):
+        raise RuntimeError("Use Linux or WSL for case workspaces")
+    from case_runner import prepare, run
+    operation = args.operation
+    report.update(operation=operation, kit=str(kit))
+    cli = kit / "duck.py"
+    if operation == "setup":
+        setup(args.root, args.shared, cli)
+        report.update(root=str(args.root))
+        return
+    manage = operation in ("new", "remove")
+    cwd = Path.cwd()
+    root = cwd if manage else cwd.parent
+    marker = read(root / ROOT)
+    if marker.get("version") != 1 or marker.get("root") != identity(root):
+        raise ValueError(f"Task root identity mismatch: {root}")
+    path = case_path(root, args.name if manage else cwd.name)
+    report.update(root=str(root), case_dir=str(path))
+    if operation == "new":
+        create(path, args.demo, cli)
+        return
+    checked_dir(path)
+    with locked(path):
+        if read(path / CASE) != dict(version=1, case=identity(path), root=identity(root)):
+            raise ValueError(f"Case identity mismatch: {path}")
+        if operation == "remove":
+            plan = preview(path, marker.get("shared"))
+            report.update(plan, removed=False)
+            if args.confirm is not None:
+                if args.confirm != plan["confirm"]:
+                    raise ValueError("Confirmation differs or data changed. Review a fresh preview.")
+                if not shutil.rmtree.avoids_symlink_attacks:
+                    raise RuntimeError("This platform lacks safe directory removal")
+                if read(path / CASE).get("case") != identity(path):
+                    raise ValueError("Case changed during preview")
+                shutil.rmtree(path)
+                report["removed"] = True
+            return
+        for name in DIRS:
+            checked_dir(path / name)
+        if operation == "status":
+            runs = sorted((path / "runs").iterdir())
+            report.update(runs=len(runs), latest=None)
+            if runs:
+                latest = checked_dir(runs[-1])
+                result = latest / "result.json"
+                report.update(latest=str(latest), result=read(result) if result.exists() else None)
+            return
+        shared = marker.get("shared")
+        if shared:
+            if not isinstance(shared, dict) or not isinstance(shared.get("path"), str):
+                raise ValueError("Invalid shared input location")
+            selected = checked_dir(Path(shared["path"]))
+            if identity(selected) != shared or selected.is_relative_to(root) or root.is_relative_to(selected):
+                raise ValueError("Shared input identity mismatch")
+            shared = selected
+        config = read(path / "case.json")
+        command, inputs = prepare(path / "inputs", config, kit, shared)
+        report.update(inputs=inputs)
+        if operation == "run":
+            run(path / "runs", config, command, report, isolated_command, save)

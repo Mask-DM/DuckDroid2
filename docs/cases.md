@@ -1,0 +1,133 @@
+# 独立运行 ARM64 SO
+
+目标是让一个 Android 15 ARM64 库在独立的地址空间中完成加载、构造和适用的 JNI 初始化。只提供实际请求的数据。`case run` 不启动 APK、Application、ART Worker 或外部模拟器。需要真实 Java 方法体或系统服务时，先记录未满足的请求，再单独决定是否扩展框架。
+
+## 选对工作目录
+
+| 所在目录 | 在这里做什么 | 保留方式 |
+|---|---|---|
+| 源码仓库 | 修改通用实现、测试、文档 | Git 版本管理 |
+| 仓库外的构建目录 | 编译和 CTest，按版本生成运行套件 | 可以重新构建 |
+| 运行套件 | 提供 `duck.py`、Worker、平台库和本指南 | 按版本保留，分析任务只读 |
+| 共享输入目录（可选） | 按系统构建版本存放只读库和 JAR | 与任何单例的删除互不影响 |
+| 任务根目录 | 创建案例，预览与确认删除 | 每个案例占一个直接子目录 |
+| 当前案例目录 | 配置、检查、运行、写结论 | 默认保留，用户决定何时删除 |
+
+用 AI 时只打开本次的案例目录。先读 `AGENTS.md` 和 `reports/`。工具会检查当前目录及创建时的身份，拒绝自动向上搜索、进入同名副本或覆盖原目录。目录规则约束这里列出的命令。对任意编辑器和 shell，需要另外设置写权限或限制工作区。
+
+## 只准备一次
+
+已收到运行套件时直接从校验开始。自行构建需要 Linux x86_64 或 WSL、Python 3.10+、util-linux，以及项目 README 列出的构建依赖。将 `SRC` 和 `AOSP15_ROOT` 指向源码仓库和 Android 15 源码树的绝对路径。下例的 `BASE` 由使用者选在仓库外。推荐 Linux 文件系统。
+
+```sh
+BASE="/srv/duckdroid2"
+BUILD="$BASE/build-standalone"
+KIT="$BASE/standalone"
+ROOT="$BASE/cases"
+cmake -S "$SRC/code" -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DDUCKEMU_AOSP15_ROOT="$AOSP15_ROOT" -DDUCKEMU_BUILD_TESTS=ON
+cmake --build "$BUILD" --parallel 4
+ctest --test-dir "$BUILD" --output-on-failure
+cmake --install "$BUILD" --component Standalone --prefix "$KIT"
+```
+
+`BASE` 可换成自己可写的普通目录。安装只接受新目录。升级时先选择另一个版本目录并分别验证。`SHA256SUMS` 用于检查文件一致性，套件来源需由使用者确认。Worker 使用独立网络与 PID 命名空间。以 root 运行命令时，Worker 降权到 nobody，套件及任务目录的各级父目录须允许其通行，选中的只读文件须可读。普通账号需允许非特权用户命名空间。不要为解决权限问题放开私有主目录，也不要关闭隔离。
+
+```sh
+(cd "$KIT" && sha256sum -c --quiet SHA256SUMS)
+DUCK="$KIT/duck.py"
+python3 -B "$DUCK" case setup "$ROOT"
+```
+
+`ROOT` 必须是绝对新路径且父目录已经存在。需要共享输入时，在首次 setup 后面加 `--shared "$BASE/shared"`，选择一个与任务根分开的已有目录。之后在清单中用 `@shared/系统版本/相对路径`。已有任务根直接使用，勿重复 setup。复制或重命名目录后原标识不再适用。迁移时在新根新建案例，拷贝原始输入、配置和需要保留的报告，勿复制目录标识。
+
+## 用真实平台库验证入口
+
+```sh
+cd "$ROOT"
+python3 -B "$DUCK" case new "平台 日志库" --demo
+cd "平台 日志库"
+python3 -B "$DUCK" case check
+python3 -B "$DUCK" case run
+python3 -B "$DUCK" case status
+```
+
+`--demo` 选择随套件构建的 ARM64 `liblog.so`。成功时 `worker_exit=0`、`jni_on_load=absent`、`jni_diagnostics=0`、`finish=ok`。此库没有 `JNI_OnLoad`，只验证加载、构造、监控与退出。再次 run 得到全新的目录。status 自身成功只说明读到了案例状态，最近一次执行看 `result.ok`。
+
+## 换成自己的 SO
+
+```sh
+cd "$ROOT"
+python3 -B "$DUCK" case new "我的样本"
+cd "我的样本"
+```
+
+把实际库放在 `inputs/target.so`，编辑 `case.json`，使用真实包名。初次只配置已经知道的条件。
+
+```json
+{
+  "package": "org.example.app",
+  "library": "target.so",
+  "timeout": 120
+}
+```
+
+```sh
+python3 -B "$DUCK" case check
+python3 -B "$DUCK" case run
+python3 -B "$DUCK" case status
+```
+
+`check` 检查清单、路径、文件及基本 ELF 头，并报告 Worker 和显式输入文件的 SHA-256。目录树内容、实际 DEX 解析、动态依赖、降权后的访问和 JNI 行为需要运行验证。文件路径以 `inputs/` 为基准，禁止宿主绝对路径、符号链接和 `..`。`@platform/liblog.so` 仅供演示。字段名、取值和路径由程序校验，不接受额外的命令行片段。`timeout` 单位为秒，范围 1 至 3600。
+
+## 怎样按需补环境
+
+先看 `stderr.log` 的首个偏差，确认调用者接下来如何处理。每次只变更一个条件，比较新旧 `runs/` 目录中的 `case.json`、`result.json` 和监控事件。没有可靠输入时保留错误。
+
+| 现象 | 先查什么 | 可采用的清单字段及边界 |
+|---|---|---|
+| libc 或目标库加载失败 | 阶段、库名、ABI、必要符号 | `library_paths` 为有序目录数组。显式 `rom_libc` 会取代默认平台路径，须配套同一系统版本的依赖 |
+| 文件或目录操作失败 | 实际客体路径、打开标志、ENOENT、ENOTDIR、EROFS | `filesystem_roots` 按顺序挂载到客体根。`state_dirs` 在新的可写层创建相对目录。mkdir 时检查可写父目录，勿用空文件掩盖读取失败 |
+| 找不到应用类 | 类加载器、真实 class_def、异常是否清除 | `dex_loader` 限一个原始标准 DEX 或含连续顶层 classes*.dex 的归档。解析失败和类不存在分别记录 |
+| 找不到系统声明 | Android 构建、类名前缀、首个匹配文件 | 在只读根提供 `system/framework/framework.jar` 和按需使用的 `apex/com.android.art/javalib/core-libart.jar`。每份分别取首个匹配项。损坏时修原始输入 |
+| 缺设备属性、静态字段 | 字段类型、访问标志、常量是否在 DEX 中、是否已被客体写入 | `property_file` 提供已核实的属性。`dex_strings` 为若干 `[类, 字段, 字符串]`，仅适用已验证的直接静态字符串读取。避免敏感值 |
+| 缺包身份或 Context | 同一包和系统的完整绑定顺序、唯一基础包路径、Context 返回记录 | 在 `dex_loader` 基础上追加 `bind_snapshot`。有证据时才加 `dex_context`，值为 `[类, 字段]`。类名采用 JNI 内部形式 |
+| 查询本包信息 | 同一原包、原始主 DEX、签名验证记录与实际路径 | `verified_archive` 依赖 `dex_context`，值是 SDK 离线验证产生的事实数据文件。需 OpenSSL 3 Crypto。原包按绑定路径放入只读根 |
+| 方法有声明却不能执行 | missing-body、static-mismatch、invalid-receiver、字段接收者类型 | 声明不提供 Java 方法体或系统服务。停止受影响的验收项，记录缺失契约。禁止伪造服务、对象或成功结果 |
+| 等待或超时 | 线程事件顺序、等待对象和剩余预算 | 有进展再调整 timeout。`jni_trace` 可设为 true 记录 JNI 请求。`immutable_roots` 只在存在只读根且整个运行期间文件不可变时开启 |
+
+例如，确认确实请求应用 DEX、系统类及某个可写父目录后，可以逐项扩展到以下配置。对应的文件与目录须提前准备。
+
+```json
+{
+  "package": "org.example.app",
+  "library": "target.so",
+  "dex_loader": "classes.dex",
+  "filesystem_roots": ["android15"],
+  "state_dirs": ["data/data/org.example.app"],
+  "jni_trace": true,
+  "timeout": 120
+}
+```
+
+`inputs/android15/system/framework/framework.jar` 在客体中对应 `/system/framework/framework.jar`。清单中的字段快照提供字符串，字符串所指的文件仍需挂载。只读根和库搜索目录不做整树摘要，复现实验时应另外保存所选版本的文件清单。
+
+## 如何读结果
+
+每次运行写到 `runs/UTC时间/`。`state/` 为一次性客体写层，`monitor/` 是独立的初始化事件，`stdout.log` 与 `stderr.log` 是原始输出。`case.json` 和 `result.json` 保留本次条件和结果。命令退出码 0 表示本次操作成功，1 表示失败，2 表示用法错误。输入检查未通过时不会启动 Worker。
+
+1. 先核对 `worker_exit`，再核对 `jni_on_load`。缺少这个字段表示没有获得该项返回证据。`absent` 表示没有该入口。
+2. `jni_registered` 是累计数量，仍需核对每次注册的返回。`jni_diagnostics` 包括客体随后处理的异常。严格模式下非零会使验收失败，即使已经返回有效 JNI 版本。
+3. 核对监控同一来源的序号和 `init/finish`，缺少结束记录不能确认完整结束。初始化不覆盖后续方法调用。
+4. 把目的、输入来源、第一次偏差、单变量对照、结论及剩余问题写入 `reports/`。遇到通用框架缺陷，在另一个源码会话用可分发的最小用例验证。新套件先跑 demo，再用原案例对照。不要将案例复制进框架。
+
+## 保留或删除
+
+保留无需操作。删除从任务根进行。先看下列命令返回的 `case_dir`、`files`、`bytes` 和 `confirm`。
+
+```sh
+cd "$ROOT"
+python3 -B "$DUCK" case remove "平台 日志库"
+```
+
+只有明确要永久删除本例的输入、所有运行和报告时才执行 `python3 -B "$DUCK" case remove "平台 日志库" --confirm "本次预览返回的确认码"`。内容变化后重新预览。忙碌、身份不符、链接或挂载点等情况会拒绝删除。运行套件、共享输入和相邻案例不随本例删除。确认码用于避免误操作，不能替代用户的删除授权。

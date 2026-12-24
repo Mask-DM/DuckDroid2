@@ -4,7 +4,7 @@ DuckDroid2 是运行在 **x86_64 Linux** 上的 Android 15 ARM64 用户态模拟
 
 | 运行方式 | 需要准备的输入 |
 |---|---|
-| 初始化 ARM64 共享库 | 本地 AOSP 15 源码树。构建会生成 bionic 和配套用户态库 |
+| [独立初始化 ARM64 SO](docs/cases.md) | 一套已构建的 Worker 和平台库。初次验证可用内置 liblog.so |
 | 校验 JNI 注册声明 | 以上构建产物和包含对应类的 DEX、APK 或 JAR |
 | 直接调用 APK、DEX 或 JAR 中的方法 | [ARM64 ART 与独立执行入口](#独立执行-dex-方法) |
 | 用 x86_64 ART 执行独立 DEX | 配套的 [x86_64 ART](code/tools/art/README.md#try-x86_64-art-for-standalone-dex) 和引导类路径 |
@@ -12,11 +12,26 @@ DuckDroid2 是运行在 **x86_64 Linux** 上的 Android 15 ARM64 用户态模拟
 
 **使用范围**　原生客体为 Android 15 ARM64（API 35）。仓库包含引擎、运行时、工具和测试源码。AOSP 源码、Android 系统镜像与私有应用均需自行准备。若只想验证基本执行，可以在[构建](#构建)后直接运行生成的 liblog.so，无需挂载系统镜像。
 
-[构建与运行](#构建) · [运行测试](#测试) · [目录说明](docs/目录说明.md) · [运行时契约](docs/runtime-contract.md) · [依赖与许可](THIRD_PARTY_NOTICES.md)
+[独立 SO 工作指南](docs/cases.md) · [构建与运行](#构建) · [运行测试](#测试) · [目录说明](docs/目录说明.md) · [运行时契约](docs/runtime-contract.md) · [依赖与许可](THIRD_PARTY_NOTICES.md)
+
+## 第一次运行独立 SO
+
+准备好[独立运行套件](docs/cases.md#只准备一次)之后，把运行套件和任务目录分开。下例使用 `$KIT` 中的命令，`$ROOT` 是准备新建的任务根目录的绝对路径。如果已经初始化过任务根，直接从 `cd` 开始。
+
+```sh
+python3 -B "$KIT/duck.py" case setup "$ROOT"
+cd "$ROOT"
+python3 -B "$KIT/duck.py" case new "平台日志库" --demo
+cd "平台日志库"
+python3 -B "$KIT/duck.py" case check
+python3 -B "$KIT/duck.py" case run
+```
+
+这个示例会实际加载并初始化 ARM64 `liblog.so`。输出应包含 `"ok": true` 和 `"jni_on_load": "absent"`。用自己的 SO 时省略 `--demo`，在新案例中放置输入并配置 `case.json`。每次运行保留一份独立记录。AI 分析任务从案例目录开始，框架开发从源码仓库开始。
+
+[按需补环境](docs/cases.md#怎样按需补环境) · [核对结果](docs/cases.md#如何读结果) · [保留或删除](docs/cases.md#保留或删除) · [框架维护](AGENTS.md)
 
 ## 选择入口
-
-直接启动应用请看[从 APK 启动](#从-apk-启动)。
 
 | 需求 | 入口 | 能确认的结果 |
 |---|---|---|
