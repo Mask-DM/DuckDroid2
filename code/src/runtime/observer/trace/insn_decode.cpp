@@ -121,7 +121,7 @@ void replaceControlCharacters(std::string &text)
 	}
 }
 
-void decodeInto(InsnInfo &out, const cs_insn &insn)
+void decodeInto(InsnInfo &out, const cs_insn &insn, uint32_t word)
 {
 	out.text = insn.mnemonic;
 	if (insn.op_str[0] != '\0')
@@ -146,6 +146,14 @@ void decodeInto(InsnInfo &out, const cs_insn &insn)
 			if (insn.id == ARM64_INS_CMP || insn.id == ARM64_INS_CMN || insn.id == ARM64_INS_TST)
 			{
 				addReg(out.reads, out.read_count, reg);
+				continue;
+			}
+			// Capstone 5 marks Rd read/write for SBFM and UBFM aliases.
+			// sf and the signed/unsigned bit vary. Bit 29 excludes BFM, which
+			// preserves destination bits. Rn may still name the same register.
+			if (i == 0 && (word & 0x3f800000U) == 0x13000000U)
+			{
+				addReg(out.writes, out.write_count, reg);
 				continue;
 			}
 			if ((op.access & CS_AC_READ) != 0)
@@ -311,7 +319,7 @@ const InsnInfo *InsnDecoder::decode(uint64_t address, uint32_t word)
 		const size_t count = cs_disasm(impl_->handle, bytes, sizeof(word), address, 0, &insn);
 		if (count == 1)
 		{
-			decodeInto(info, insn[0]);
+			decodeInto(info, insn[0], word);
 		}
 		if (insn != nullptr)
 		{
