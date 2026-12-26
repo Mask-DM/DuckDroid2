@@ -12,6 +12,7 @@
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "common/log/logger.hpp"
 #include "runtime/loader/module.hpp"
@@ -317,8 +318,9 @@ struct CurrentInstruction
 	bool valid = false;
 	uint64_t line = 0;
 	uint64_t pc = 0;
-	std::array<PendingAccess, 8> accesses{};
-	uint8_t access_count = 0;
+	// Interleaved vector loads/stores can issue 64 byte accesses.
+	// Reuse capacity across instructions on this engine.
+	std::vector<PendingAccess> accesses;
 };
 
 struct EngineTraceState
@@ -485,7 +487,7 @@ class FileInsnTrace final : public InsnTraceSink
 		current.valid = true;
 		current.line = line;
 		current.pc = address;
-		current.access_count = 0;
+		current.accesses.clear();
 
 		if (info->is_svc)
 		{
@@ -545,11 +547,7 @@ class FileInsnTrace final : public InsnTraceSink
 		{
 			return;
 		}
-		if (current.access_count < current.accesses.size())
-		{
-			current.accesses[current.access_count++] = PendingAccess{ write,
-				address & kAddressMask };
-		}
+		current.accesses.push_back({ write, address & kAddressMask });
 	}
 
 	bool onRunEnd(void *engine_pointer, uint64_t engine_id) override
@@ -593,11 +591,10 @@ class FileInsnTrace final : public InsnTraceSink
 		auto state = states_.find(engine_id);
 		if (state != states_.end())
 		{
-			for (uint8_t i = 0; i < state->second.current.access_count; ++i)
+			for (const auto &access : state->second.current.accesses)
 			{
-				emitMemoryAccess(pending.line, state->second.current.accesses[i]);
+				emitMemoryAccess(pending.line, access);
 			}
-			state->second.current.access_count = 0;
 		}
 		flushAtLimit(pending.line);
 	}

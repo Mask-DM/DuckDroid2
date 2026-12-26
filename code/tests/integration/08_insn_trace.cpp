@@ -95,6 +95,72 @@ Result<GuestVA> loadBlob(RuntimeInstance& guest, std::string_view name,
     return region.value();
 }
 
+void checkMemoryEvents(RuntimeInstance& guest) {
+    // Each interleaved vector operation generates 64 byte accesses. A later
+    // call writes one more byte, which the caller reads after returning.
+    constexpr uint32_t code[] = {
+        0x4cdf0000, 0x4c9f0000, // ld4, st4 {v0.16b-v3.16b}, [x0], #64
+        0xaa1e03ef, 0x94000003, // mov x15, x30; bl outside
+        0x39400000, 0xd65f01e0, // ldrb w0, [x0]; ret x15
+        0x528000e1, 0x39000001, 0xd65f03c0, // outside: mov w1, #7; strb w1, [x0]; ret
+    };
+    auto entry = guest.mapMemory(kGuestPageSize, PermReadExec, "interleaved-code");
+    auto data = guest.mapMemory(kGuestPageSize, PermReadWrite, "interleaved-data");
+    CHECK_RESULT(entry);
+    CHECK_RESULT(data);
+    if (!entry.ok() || !data.ok()) return;
+    CHECK_RESULT(guest.writeMemory(entry.value(), code, sizeof(code)));
+    const GuestVA base = data.value() + 0x100;
+    std::array<uint8_t, 129> input{};
+    for (size_t i = 0; i < 64; ++i) input[i] = static_cast<uint8_t>(i + 1);
+
+    auto capture = [&](const char* name, size_t size, uint64_t limit) {
+        CHECK_RESULT(guest.writeMemory(base, input.data(), input.size()));
+        observer::InsnTraceOptions options;
+        options.directory = std::string(DUCKEMU_TRACE_DIR) + name;
+        options.begin = entry.value();
+        options.size = size;
+        options.max_instructions = limit;
+        CHECK_RESULT(guest.startInsnTrace(options));
+        std::array<uint64_t, 8> args{base.value()};
+        auto call = guest.callFunction(entry.value(), args);
+        guest.stopInsnTrace();
+        CHECK_RESULT(call);
+        if (call.ok()) CHECK_EQ(call.value().return_value, 7);
+        std::array<uint8_t, 64> copied{};
+        CHECK_RESULT(guest.readMemory(base + 64, copied.data(), copied.size()));
+        CHECK(std::memcmp(input.data(), copied.data(), copied.size()) == 0);
+
+        const bool full = size == sizeof(code);
+        const auto lines = splitLines(readFile(options.directory + "/code.log"));
+        CHECK_EQ(lines.size(), limit ? limit : size / 4);
+        std::vector<std::vector<std::string>> events;
+        for (const auto& line : splitLines(readFile(options.directory + "/rw.log"))) {
+            const auto fields = splitTabs(line);
+            if (fields.size() == 3 && (fields[1] == "r" || fields[1] == "w")) events.push_back(fields);
+        }
+        const size_t expected = limit ? 128 : (full ? 130 : 129);
+        CHECK_EQ(events.size(), expected);
+        if (events.size() != expected) return;
+        auto check = [&](size_t i, uint64_t index, const char* kind, size_t offset) {
+            CHECK_EQ(parseHex(events[i][0]), index);
+            CHECK(events[i][1] == kind);
+            CHECK_EQ(parseHex(events[i][2]), base.value() + offset);
+        };
+        for (size_t i = 0; i < 64; ++i) {
+            check(i, 0, "r", i);
+            check(i + 64, 1, "w", i + 64);
+        }
+        if (!limit) {
+            if (full) check(128, 5, "w", 128);
+            check(expected - 1, full ? 7 : 4, "r", 128);
+        }
+    };
+    capture("/08_insn_events_full", sizeof(code), 0);
+    capture("/08_insn_events_caller", 6 * sizeof(uint32_t), 0);
+    capture("/08_insn_events_limit", sizeof(code), 2);
+}
+
 void checkStoppedTrace(const std::string& directory) {
     constexpr GuestVA pc{0x10000};
     const uint32_t code[] = {0x91000400, 0x91000400}; // twice add x0,x0,#1
@@ -164,6 +230,7 @@ int main() {
         return test::finish("08_insn_trace");
     }
     RuntimeInstance& guest = *created.value();
+    checkMemoryEvents(guest);
 
     std::vector<uint8_t> main_bytes;
     std::vector<uint8_t> ext_bytes;
