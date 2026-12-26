@@ -218,7 +218,12 @@ void decodeInto(InsnInfo &out, const cs_insn &insn, uint32_t word)
 	if (isReturnInstruction(insn.id))
 	{
 		out.is_return = true;
-		addReg(out.reads, out.read_count, InsnReg::Lr);
+		// An explicit RET operand is already recorded above, including XZR
+		// (no tracked GPR). Only the operand-less forms need an implicit LR.
+		if (insn.id != ARM64_INS_RET || detail.op_count == 0)
+		{
+			addReg(out.reads, out.read_count, InsnReg::Lr);
+		}
 	}
 	if (insn.id == ARM64_INS_SVC)
 	{

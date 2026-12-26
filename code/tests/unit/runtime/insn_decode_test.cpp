@@ -121,6 +121,20 @@ int main() {
     CHECK(ret->is_return);
     expectRead(*ret, InsnReg::Lr);
     CHECK_EQ(ret->write_count, 0);
+    CHECK_EQ(ret->read_count, 1);
+
+    // RET Xn reads the selected return address, not a second implicit LR.
+    auto explicitReturn = [&](uint32_t word, InsnReg reg) {
+        const InsnInfo* info = decoder.decode(0x103c, word);
+        CHECK(info->is_return);
+        CHECK(!info->is_call);
+        CHECK_EQ(info->write_count, 0);
+        if (reg != InsnReg::None) expectRead(*info, reg);
+        CHECK_EQ(info->read_count, reg == InsnReg::None ? 0 : 1);
+    };
+    explicitReturn(0xd65f0120, InsnReg::X9);   // ret x9
+    explicitReturn(0xd65f03a0, InsnReg::Fp);   // ret x29
+    explicitReturn(0xd65f03e0, InsnReg::None); // ret xzr
 
     // CMP, CMN and TST discard the arithmetic result. All GPR operands
     // are inputs, including operand zero in the disassembled aliases.
