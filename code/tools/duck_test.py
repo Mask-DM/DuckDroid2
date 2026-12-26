@@ -285,6 +285,43 @@ class InstructionTraceTest(unittest.TestCase):
                 insn_report.compare(self.left, self.right, **flags)
         self.assertEqual(insn_report.selected_registers(False, ["x1", "X1"], True), {"X1"})
 
+    def test_call_lr_observations(self):
+        args = ("diff", self.left, self.right, "--register", "lr")
+        key = "call_lr_matches_pc_plus_4"
+        left, right = self.left / "code.log", self.right / "code.log"
+        left.write_text(self.row(offset=8, asm="blr x9", writes='{"LR":"0x100c"}'))
+        right.write_text(self.row(offset=8, asm="bl #0x2080", writes='{"LR":"0x2020"}', base=0x2000))
+        self.assertNotIn(key, self.report(*args)["first_difference"])
+        shown = self.report(*args, "--show-values")["first_difference"]
+        self.assertEqual(shown["values"]["LR"], dict(left="0x100c", right="0x2020"))
+        self.assertEqual(shown[key], dict(left=True, right=False))
+
+        # Relocation changes the raw write even when both observations match.
+        right.write_text(self.row(offset=8, asm="bl #0x2080", writes='{"LR":"0x200c"}', base=0x2000))
+        self.assertEqual(self.report(*args, "--show-values")["first_difference"][key],
+                         dict(left=True, right=True))
+        left.write_text(self.row(asm="bl #0x10", writes='{"LR":"0x0"}', base=0xfffffffffffffffc))
+        right.write_text(self.row(asm="blr x9"))
+        self.assertEqual(self.report(*args, "--show-values")["first_difference"][key],
+                         dict(left=True, right=None))
+        left.write_text(self.row(asm="mov x30, x9", writes='{"LR":"0x1004"}'))
+        self.assertNotIn(key, self.report(*args, "--show-values")["first_difference"])
+
+    def test_threaded_call_lr_observations(self):
+        from unittest.mock import patch
+        (self.left / "threads.tsv").write_text("0\t0x1\n1\t0x2\n")
+        (self.right / "threads.tsv").write_text("0\t0x2\n1\t0x1\n")
+        (self.left / "code.log").write_text(
+            self.row(0, 0, "blr x9", '{"LR":"0x1020"}') + self.row(1, 4, "bl #0x1100", '{"LR":"0x1008"}'))
+        (self.right / "code.log").write_text(
+            self.row(0, 4, "blr x9", '{"LR":"0x1030"}') + self.row(1, 0, "bl #0x1100", '{"LR":"0x1024"}'))
+        with patch("insn_report._THREAD_BLOCK", 1):
+            result = self.report("diff", self.left, self.right, "--by-thread", "--register", "LR", "--show-values")
+        key = "call_lr_matches_pc_plus_4"
+        self.assertNotIn(key, result["global_first_difference"])
+        self.assertEqual([thread["first_difference"][key] for thread in result["threads"]],
+                         [dict(left=False, right=False), dict(left=True, right=False)])
+
     def test_register_writes(self):
         (self.left / "code.log").write_text(self.row(writes='{"X0":"0x7101","W1":"0x1","SP":"0x0"}'))
         (self.right / "code.log").write_text(self.row(writes='{"W1":"0x01","X0":"0x7102"}'))

@@ -219,6 +219,8 @@ python3 -B "$DUCK" trace diff "$LEFT" "$RIGHT" --register W0 --show-values
 
 默认只报告发生差异的寄存器名。需要核实算术结果时，加 `--register W0 --show-values`。首个差异为 `writes` 时，`first_difference.values.W0.left` 和 `right` 给出该条指令写入的十六进制值。`null` 表示这一侧没有记录到写入，`"0x0"` 表示写入了零。仅列出显式选择且有差异的寄存器。`--show-values` 必须配合 `--register`，不能配合 `--writes`。首个差异为偏移或长度时没有 `values`。源码仓库 `docs/scalar-vm.md` 提供可复跑的数组运算示例。
 
+用 `--register LR --show-values` 比较链接寄存器时，若首处写入差异包含 `LR`，且至少一侧在 `BL` 或 `BLR` 行记录了 `LR` 写入，差异对象会附带 `call_lr_matches_pc_plus_4`。`left` 和 `right` 分别表示采样值是否等于该侧的 `PC + 4`（按 64 位回绕）。不适用或未记录写入的一侧为 `null`。两侧加载基址不同时，原值可以不同且两侧均为 `true`。`false` 只说明采样值不符，需结合采样时机和 `bl.log` 核对。分线程比较沿用相同规则，差异计数始终按原始值计算。
+
 `reads` 按原日志展示。核对旧记录时留意位域指令的目的寄存器旧值。例如 `lsl w8, w9, #1` 只用 `W9` 计算结果，旧记录可能还列出 `W8`。`lsl w8, w8, #1` 确实读取 `W8`。对于 `CSEL`，还要结合条件判断哪个输入被选中。
 
 比较前自行核对库摘要、跟踪范围、线程顺序和上限。默认按全局序号配对。工具不校正寄存器里的指针，也不从相同偏移推断指令编码相同。只观察到了同一段前缀时，结论只覆盖这段前缀。原始记录可能含私有数据，留在当前案例。另有 `threads.tsv` 记录线程切换，`bl.log` 记录区间外调用，`rw.log` 记录访存快照。记录范围和文件语义详见源码仓库的 `docs/runtime-contract.md`。

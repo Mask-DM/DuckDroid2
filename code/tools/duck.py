@@ -297,7 +297,8 @@ def arguments(argv):
     values.add_argument("--register", action="append", default=[], metavar="NAME",
                         help="Also compare writes to X0-X28, W0-W30, FP, LR or SP (repeatable)")
     diff.add_argument("--show-values", action="store_true",
-                      help="Include changed writes at the first difference in hex (requires --register)")
+                      help="Show first changed writes in hex and check BL/BLR link values against PC+4 "
+                           "(requires --register)")
     for name, description in (("stats", "Summarize a KTR"), ("diff", "Compare two KTRs")):
         trace = sub.add_parser(name, help=description)
         trace.add_argument("input", type=Path)

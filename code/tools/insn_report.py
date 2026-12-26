@@ -129,7 +129,7 @@ def _rows(stream):
                 raise ValueError("misaligned or inconsistent PC and offset")
         except (ValueError, RecursionError) as error:
             raise ValueError(f"{stream.name} line {index + 1}: {error}") from None
-        yield offset, mnemonic, writes
+        yield offset, mnemonic, writes, pc
 
 
 def _hot(counts):
@@ -162,7 +162,7 @@ def summary(directory):
     hits, branches = Counter(), Counter()
     db = None
     with _open(directory) as stream, ExitStack() as stack:
-        for offset, mnemonic, _ in _rows(stream):
+        for offset, mnemonic, _, _ in _rows(stream):
             if len(hits) >= _BATCH_OFFSETS and offset not in hits:
                 if db is None:
                     db = stack.enter_context(_database())
@@ -197,6 +197,13 @@ def selected_registers(writes, registers, show_values):
     return selected
 
 
+def _call_lr_matches(row):
+    _, mnemonic, values, pc = row
+    if mnemonic in ("bl", "blr") and "LR" in values:
+        return values["LR"] == (pc + 4) % (1 << 64)
+    return None
+
+
 def _difference(index, x, y, writes, selected, show_values):
     if x is None or y is None:
         kind = "length"
@@ -221,6 +228,10 @@ def _difference(index, x, y, writes, selected, show_values):
                        "right": hex(y[2][name]) if name in y[2] else None}
                 for name in changed
             }
+            if "LR" in changed:
+                left, right = _call_lr_matches(x), _call_lr_matches(y)
+                if left is not None or right is not None:
+                    first["call_lr_matches_pc_plus_4"] = dict(left=left, right=right)
     return first
 
 
@@ -289,9 +300,12 @@ class _Aligned:
 
     def accept(self, side, index, row):
         if self.counts[side] >= self.counts[1 - side]:
-            writes, selected, _ = self.flags
+            writes, selected, show_values = self.flags
             values = row[2] if writes else {k: row[2][k] for k in selected if k in row[2]}
-            self.tail.append((index, (row[0], None, values)))
+            # Only selected call observations need the original PC across a scheduling gap.
+            keep_lr = show_values and "LR" in values
+            mnemonic, pc = (row[1], row[3]) if keep_lr else (None, None)
+            self.tail.append((index, (row[0], mnemonic, values, pc)))
             if len(self.tail) == _THREAD_BLOCK:
                 self.storage().execute("INSERT INTO pending VALUES (?,?,?)",
                                        (self.tid, self.next_block, json.dumps(list(self.tail))))
